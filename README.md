@@ -10,11 +10,10 @@ to be worth a bet — the "Recommended Bets" tab.
 **Stack:** Python / FastAPI / SQLAlchemy backend, React (Vite) frontend,
 SQLite by default (swap in Postgres via one env var).
 
-## Why this exists
+## Highlights
 
-This was built as a portfolio project to demonstrate backend API
-design, database modeling, auth, and an actual algorithmic component —
-not just CRUD. The two things worth pointing a reviewer at:
+Beyond the CRUD layer (auth, markets, bets), the two most interesting
+pieces are:
 
 - `backend/app/services/market_service.py` — the pari-mutuel resolution
   math (winners split the pool proportional to their stake, minus a
@@ -142,16 +141,3 @@ by `EV × confidence` and the top N (positive-EV only) are returned from
   (e.g. auto-resolving sports markets against final scores).
 - A backtester for the EV engine against historical resolved markets,
   to actually measure whether the recommendations were profitable.
-
-## Resume bullet ideas
-
-- Built a full-stack prediction market platform (FastAPI + React) with
-  JWT auth, pari-mutuel market settlement, and a REST API covering
-  auth, markets, bets, and recommendations.
-- Designed and implemented an expected-value recommendation engine
-  using a pluggable estimator pattern, combining a time-series
-  mean-reversion model with an optional live sportsbook-odds
-  integration, to rank markets by risk-adjusted edge.
-- Wrote a 13-test pytest suite covering auth, pari-mutuel payout
-  correctness, and the recommendation engine's statistical logic,
-  using dependency-injected SQLite fixtures for isolated test runs.
