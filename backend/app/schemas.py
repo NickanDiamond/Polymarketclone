@@ -52,6 +52,7 @@ class MarketOut(BaseModel):
     title: str
     description: str
     category: str
+    source: str
     status: MarketStatus
     resolved_outcome: Outcome | None
     yes_pool: float

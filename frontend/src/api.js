@@ -1,5 +1,12 @@
 const TOKEN_KEY = "edge_token";
 
+// In local dev, Vite's proxy (see vite.config.js) forwards relative "/api"
+// calls to the backend, so BASE stays empty. In production there's no dev
+// server to proxy for you — set VITE_API_URL (on Vercel: Project Settings
+// -> Environment Variables) to your deployed backend's URL, e.g.
+// https://edge-backend.up.railway.app
+const BASE = import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL}/api` : "/api";
+
 export function getToken() {
   return localStorage.getItem(TOKEN_KEY);
 }
@@ -16,7 +23,7 @@ async function request(path, { method = "GET", body, auth = true } = {}) {
     if (token) headers["Authorization"] = `Bearer ${token}`;
   }
 
-  const res = await fetch(`/api${path}`, {
+  const res = await fetch(`${BASE}${path}`, {
     method,
     headers,
     body: body ? JSON.stringify(body) : undefined,

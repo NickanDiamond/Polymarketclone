@@ -7,14 +7,19 @@ every open market, estimates a "fair" probability independent of the
 current pooled price, and surfaces the ones that look mispriced enough
 to be worth a bet — the "Recommended Bets" tab.
 
+Markets aren't only hand-seeded demo data: a scheduler pulls real,
+currently-open markets from Polymarket and Kalshi every 15 minutes (no
+API key or wallet needed for either), so the app has live markets to
+show, and a backtest script grades the recommendation engine against
+real resolved markets — not just a plausible-sounding story.
+
 **Stack:** Python / FastAPI / SQLAlchemy backend, React (Vite) frontend,
 SQLite by default (swap in Postgres via one env var).
 
-## Why this exists
+## Highlights
 
-This was built as a portfolio project to demonstrate backend API
-design, database modeling, auth, and an actual algorithmic component —
-not just CRUD. The two things worth pointing a reviewer at:
+Beyond the CRUD layer (auth, markets, bets), the most interesting pieces
+are:
 
 - `backend/app/services/market_service.py` — the pari-mutuel resolution
   math (winners split the pool proportional to their stake, minus a
@@ -24,30 +29,40 @@ not just CRUD. The two things worth pointing a reviewer at:
   (an offline time-weighted-average / mean-reversion model, and an
   optional live sportsbook-odds devigger), and a standard EV formula
   (`fair_prob / price - 1`) to rank markets by how mispriced they look.
-  The docstring at the top of that file explains the reasoning.
+- `backend/app/services/ingest.py` — pulls real markets + their price
+  history from Polymarket and Kalshi's public (no-auth) APIs, on a
+  15-minute scheduler, with per-record error handling so one malformed
+  listing or a provider outage never takes down the whole ingest run.
+- `backend/app/backtest.py` — grades the engine against real resolved
+  markets with a proper look-ahead-bias guard (see "Backtest" below) and
+  reports honestly, including where it *doesn't* beat the market.
 
 ## Project layout
 
 ```
 backend/
   app/
-    main.py                FastAPI app + router wiring
-    models.py               SQLAlchemy models (User, Market, Bet, PricePoint)
-    schemas.py               Pydantic request/response schemas
-    auth.py / deps.py         JWT auth, password hashing, current-user dependency
-    routers/                  auth, markets, bets, recommendations
+    main.py                 FastAPI app, router wiring, ingest scheduler (lifespan)
+    models.py                SQLAlchemy models: User, Market, Bet, PricePoint,
+                              ExternalPricePoint
+    schemas.py                Pydantic request/response schemas
+    auth.py / deps.py          JWT auth, password hashing, current-user dependency
+    routers/                   auth, markets, bets, recommendations, admin
     services/
-      market_service.py       market creation, resolution + payout math
-      bet_service.py          placing a bet against the pool
-      ev_engine.py             the recommendation / mispricing engine
-    seed.py                   demo users + markets + simulated betting history
-  tests/                     pytest suite (auth, betting math, EV engine)
+      market_service.py        market creation, resolution + payout math
+      bet_service.py           placing a bet against the pool
+      ev_engine.py              the recommendation / mispricing engine
+      ingest.py                 Polymarket + Kalshi fetch/parse/upsert
+    backtest.py                CLI: grades the engine against resolved markets
+    seed.py                    demo users + local markets + simulated betting history
+  tests/                      pytest suite (auth, betting math, EV engine, ingest
+                               parsing, backtest math — 41 tests, no live network)
 frontend/
   src/
-    pages/                    Markets, MarketDetail, Recommendations, Portfolio, auth
-    components/                MarketCard, BetForm, EdgeBadge, Navbar
-    context/AuthContext.jsx    JWT session handling
-    api.js                     fetch wrapper for the backend
+    pages/                     Markets, MarketDetail, Recommendations, Portfolio, auth
+    components/                 MarketCard, BetForm, EdgeBadge, Navbar
+    context/AuthContext.jsx     JWT session handling
+    api.js                      fetch wrapper for the backend (configurable base URL)
 ```
 
 ## Running it locally
@@ -59,13 +74,18 @@ cd backend
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env          # defaults are fine for local dev
-python -m app.seed            # creates demo users + 6 markets with betting history
+python -m app.seed            # creates demo users + 6 local markets with betting history
 uvicorn app.main:app --reload --port 8000
 ```
 
+On boot, the scheduler immediately polls Polymarket + Kalshi once (then
+every 15 minutes) and pulls in real open markets alongside the seeded
+demo ones. Set `SCHEDULER_ENABLED=false` in `.env` to stay fully offline.
+
 Demo accounts created by the seed script:
 
-- `admin@example.com` / `admin1234` (can create + resolve markets)
+- `admin@example.com` / `admin1234` (can create + resolve markets, and
+  trigger an ingest run on demand: `POST /api/admin/ingest/run`)
 - `demo@example.com` / `demo1234`
 
 API docs: http://localhost:8000/docs (FastAPI's auto-generated Swagger UI).
@@ -89,10 +109,13 @@ source .venv/bin/activate
 pytest
 ```
 
-13 tests covering auth, market/bet creation, insufficient-balance
-rejection, pari-mutuel payout math, and the EV engine's estimator logic
-(including a synthetic "whipsawed price" scenario it's specifically
-designed to catch).
+41 tests covering auth, market/bet creation, insufficient-balance
+rejection, pari-mutuel payout math, the EV engine's estimator logic
+(including a synthetic "whipsawed price" scenario and ingested-market
+history), Polymarket/Kalshi response parsing against fixture JSON, the
+admin ingest endpoint's auth, and the backtest's Brier-score math and
+look-ahead-bias guard. None of this hits a live network — see "A note on
+verifying the ingest code" below.
 
 ## How the market mechanics work
 
@@ -105,53 +128,160 @@ central limit order book). When an admin resolves the market, the
 *entire* pool (both sides combined, minus a 2% platform fee) is split
 among winners in proportion to their stake in the winning side.
 
+## How real markets get in
+
+`services/ingest.py` polls two public, no-auth-required endpoints:
+
+- **Polymarket** — market listings from the Gamma API
+  (`gamma-api.polymarket.com/markets`), price history from the CLOB
+  API's `/prices-history`, keyed by the YES outcome's token id.
+- **Kalshi** — market listings from `/trade-api/v2/markets` (cursor
+  paginated), price history from `/candlesticks` (or the
+  `/historical/markets/{ticker}/candlesticks` variant for markets that
+  settled before Kalshi's historical-data cutover).
+
+A new market is upserted keyed by `(source, external_ref)` and its
+`yes_pool`/`no_pool` are **seeded once**, from the real exchange's price
+at creation, so our implied price starts out matching reality — after
+that, ingestion never touches the pool again, so local betting activity
+genuinely drives the price from there (a nice side effect: you can watch
+whether your users or the real market end up more accurate). Every poll
+also appends the real exchange's current price to a separate
+`ExternalPricePoint` table, which is what the EV engine and the backtest
+read for "past prices" on an ingested market — not the pool, which has
+no history for a market nobody's bet on yet. When Polymarket/Kalshi mark
+a market closed/settled with a clear result, ingest calls the same
+`resolve_market()` used for manually-resolved markets, so local bets pay
+out correctly without any admin action.
+
+Both providers' fetch/parse code is split on purpose:
+`fetch_polymarket_markets()` / `fetch_kalshi_markets()` do the network
+I/O, while `parse_polymarket_market()` / `parse_kalshi_market()` are
+pure functions (dict in, normalized dict out) tested against hand-built
+fixture JSON in `tests/test_ingest.py` — that's what makes the parsing
+logic testable without hitting the network at all.
+
+### A note on verifying the ingest code
+
+This was built in a sandboxed environment whose network egress doesn't
+reach `gamma-api.polymarket.com`, `clob.polymarket.com`, or
+`api.elections.kalshi.com` — so the parsing logic is based on each
+exchange's published API docs, not a live response seen firsthand. Every
+parse function is defensive (accepts a couple of plausible field-name
+variants, skips rather than crashes on anything unexpected) and the
+whole pipeline was smoke-tested end-to-end against the *blocked* network
+(confirms it fails closed: logs a warning, returns an empty list, never
+crashes the app). Once this is deployed somewhere with normal internet
+access, check `GET /api/markets` for polymarket/kalshi-sourced rows, or
+the server logs after `POST /api/admin/ingest/run`, to confirm the field
+mapping is right — if a provider changed something, `ingest.py`'s
+`parse_*` functions are the only place that needs a fix.
+
 ## How the recommendation engine works
 
 For every open market, `ev_engine.py` runs whichever fair-value
 estimators apply:
 
-1. **HistoricalDriftEstimator** (always on) computes the market's
-   time-weighted average price from `PricePoint` snapshots (recorded on
-   every bet) and compares it to the *current* price. A market with a
-   long, stable history that just got knocked around by one big bet
+1. **HistoricalDriftEstimator** (always on) computes a time-weighted
+   average price and compares it to the *current* price. For an
+   ingested market this uses the real exchange's own price history
+   (`ExternalPricePoint`); for a local demo market (or an ingested one
+   that's too new to have real history yet) it falls back to our own
+   pool's bet-driven history (`PricePoint`). A market whose price just
+   got knocked around by one big move away from a long, stable average
    is exactly the kind of mispricing this catches — the idea being that
-   thin liquidity lets a single large bettor move the price further
-   than the "true" consensus probability would justify.
+   thin liquidity lets a single large bettor (or trade) move the price
+   further than the "true" consensus probability would justify.
 
 2. **ExternalOddsEstimator** (optional — needs a free API key from
    [the-odds-api.com](https://the-odds-api.com/), set as `ODDS_API_KEY`
    in `.env`) pulls live sportsbook odds for markets tagged with an
-   `external_ref`, devigs the two-way line, and treats the resulting
-   consensus probability as the fair value. This is closer to what an
-   actual arbitrage/mispricing scanner does, but needs a market that's
-   actually about a sportsbook-covered event and a live key, so it's
-   off by default.
+   `external_ref` that matches a sportsbook-covered event, devigs the
+   two-way line, and treats the resulting consensus probability as fair
+   value. Off by default since it needs a live key and a sportsbook
+   match.
 
-Whichever estimator applies (and has the higher confidence, if both
-do) produces a `fair_prob`. The engine then computes expected value per
+Whichever estimator applies (and has the higher confidence, if both do)
+produces a `fair_prob`. The engine then computes expected value per
 dollar staked using the same math professional bettors use for
 share-priced markets: `EV = fair_prob / price - 1`. Markets are ranked
 by `EV × confidence` and the top N (positive-EV only) are returned from
 `GET /api/recommendations`.
 
+## Backtest
+
+```bash
+cd backend
+source .venv/bin/activate
+python -m app.backtest                    # writes BACKTEST_RESULTS.md
+python -m app.backtest --snapshot-hours 12
+```
+
+For every resolved, ingested market with enough recorded price history:
+
+1. Snapshot time = `resolved_at` minus 24h (configurable).
+2. Truncate that market's `ExternalPricePoint` history to points at or
+   before the snapshot — **this is the look-ahead-bias guard**: the
+   engine only ever sees data a real bettor would've had at that moment,
+   never the resolution itself or any price movement after the
+   snapshot. `tests/test_backtest.py` has a test specifically asserting
+   post-snapshot points never leak in.
+3. Run the same `time_weighted_average()` the live engine uses on the
+   truncated history to get the engine's `fair_prob`.
+4. Score both the engine's `fair_prob` and the raw market price at the
+   snapshot against the real outcome with **Brier score** (mean squared
+   error between a stated probability and the 0/1 outcome — lower is
+   better). This is deliberately symmetric: the engine has to actually
+   beat "just use the market price," not just produce a confident number.
+5. Also simulate a $1 bet at the snapshot price on whichever side the
+   engine's EV math preferred, using the real resolution to compute
+   realized profit.
+
+The report states plainly whether the engine beat, tied, or lost to the
+raw market price — "the engine didn't beat the market" is still an
+honest, explainable result if it comes up, not something to hide.
+
+**Known limitation:** this only backtests `HistoricalDriftEstimator`.
+`ExternalOddsEstimator` isn't backtested because The Odds API's
+historical-odds endpoint isn't on its free tier — there's no free way to
+pull sportsbook lines as they stood in the past. The README says so
+rather than quietly only testing the part that's easy to test.
+
+Because the backtest needs *resolved* ingested markets with history from
+*well before* their resolution, it has nothing to grade until the
+scheduler has been running against real markets for a while. To speed
+that up, `ingest.backfill_price_history(db, market)` pulls a market's
+*entire* price history in one call (Polymarket's CLOB history, or
+Kalshi's candlesticks) instead of waiting to accumulate it 15 minutes at
+a time — useful to run once, right after a market first gets ingested
+and resolves.
+
+## Deploying (Vercel + Railway)
+
+This is a split deployment: Vercel is great for the React frontend but
+is a poor fit for this backend, since it runs Python as stateless
+serverless functions and this app needs a persistent process (for the
+scheduler) and a filesystem SQLite can actually keep writing to.
+
+1. **Backend → Railway.** New Project → Deploy from GitHub → this repo,
+   Root Directory `backend`. Railway picks up the `Procfile` (seeds demo
+   data, then starts the server). Set env vars `SECRET_KEY` (any random
+   string) and, once you have it, `CORS_ORIGINS` (your Vercel URL).
+2. **Frontend → Vercel.** Import the repo, Root Directory `frontend`
+   (Vite auto-detected). Set `VITE_API_URL` to your Railway URL (no
+   trailing slash).
+3. Go back to Railway and set `CORS_ORIGINS` to your Vercel URL, then
+   redeploy.
+
+Your Vercel URL is the live link for a resume/LinkedIn — it'll be
+showing real Polymarket/Kalshi markets within 15 minutes of first boot.
+
 ## What I'd build next
 
 - A proper order-book / CLOB matching engine instead of pari-mutuel
   pooling, to more closely match how Polymarket/Kalshi actually work.
-- A real market-resolution oracle instead of manual admin resolution
-  (e.g. auto-resolving sports markets against final scores).
-- A backtester for the EV engine against historical resolved markets,
-  to actually measure whether the recommendations were profitable.
-
-## Resume bullet ideas
-
-- Built a full-stack prediction market platform (FastAPI + React) with
-  JWT auth, pari-mutuel market settlement, and a REST API covering
-  auth, markets, bets, and recommendations.
-- Designed and implemented an expected-value recommendation engine
-  using a pluggable estimator pattern, combining a time-series
-  mean-reversion model with an optional live sportsbook-odds
-  integration, to rank markets by risk-adjusted edge.
-- Wrote a 13-test pytest suite covering auth, pari-mutuel payout
-  correctness, and the recommendation engine's statistical logic,
-  using dependency-injected SQLite fixtures for isolated test runs.
+- A paid Odds API plan (or another historical-odds source) so
+  `ExternalOddsEstimator` can be backtested too, not just the offline
+  drift estimator.
+- Alembic migrations instead of `create_all` — fine for a from-scratch
+  demo, not how you'd evolve a schema with real user data in it.

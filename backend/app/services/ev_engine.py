@@ -44,7 +44,7 @@ from sqlalchemy.orm import Session
 import httpx
 
 from app.config import settings
-from app.models import Market, MarketStatus, Outcome, PricePoint
+from app.models import ExternalPricePoint, Market, MarketStatus, Outcome, PricePoint
 
 
 @dataclass
@@ -65,8 +65,44 @@ class FairValueEstimator:
         raise NotImplementedError
 
 
+def time_weighted_average(timestamped_probs: list[tuple]) -> float:
+    """Time-weight a (timestamp, yes_prob) series by how long each value
+    held before the next one replaced it (the last point is weighted up
+    to the series' own final timestamp, i.e. a point with no successor
+    contributes a minimal weight — callers that want it weighted "up to
+    now" should append a synthetic trailing point first).
+
+    Pulled out as a standalone, DB-free function so both the live
+    HistoricalDriftEstimator and the backtest script (which must only see
+    points up to a snapshot time, never the live `market.price_points`
+    relationship) share one implementation.
+    """
+    if not timestamped_probs:
+        raise ValueError("time_weighted_average requires at least one point")
+
+    ordered = sorted(timestamped_probs, key=lambda tp: tp[0])
+    weighted_sum = 0.0
+    weight_total = 0.0
+    for i, (ts, prob) in enumerate(ordered):
+        if i + 1 < len(ordered):
+            weight = max((ordered[i + 1][0] - ts).total_seconds(), 1.0)
+        else:
+            weight = 1.0
+        weighted_sum += prob * weight
+        weight_total += weight
+
+    return weighted_sum / weight_total if weight_total > 0 else ordered[-1][1]
+
+
 class HistoricalDriftEstimator(FairValueEstimator):
-    """Time-weighted average price vs. current price, in thin markets."""
+    """Time-weighted average price vs. current price, in thin markets.
+
+    For an ingested market (source="polymarket"/"kalshi"), "past prices"
+    means the *real* exchange's own price history (ExternalPricePoint) —
+    comparing our own bet-driven PricePoint history wouldn't be
+    meaningful if few or no local users have bet on it yet. For a local
+    demo market, it falls back to PricePoint exactly as before.
+    """
 
     name = "historical_drift"
     MIN_POINTS = 3
@@ -75,35 +111,34 @@ class HistoricalDriftEstimator(FairValueEstimator):
         return True
 
     def estimate(self, db: Session, market: Market) -> Estimate | None:
-        points: list[PricePoint] = list(market.price_points)
+        using_external = market.source != "local"
+        points = list(market.external_price_points) if using_external else list(market.price_points)
+
+        if using_external and len(points) < self.MIN_POINTS:
+            # Not enough real-exchange history yet (just ingested) — fall
+            # back to our own pooled-bet history rather than giving up.
+            points = list(market.price_points)
+            using_external = False
+
         if len(points) < self.MIN_POINTS:
             return None
 
-        # Time-weight each observed price by how long it held before the
-        # next bet changed it (last point weighted up to "now").
-        weighted_sum = 0.0
-        weight_total = 0.0
-        for i, point in enumerate(points):
-            start = point.timestamp
-            end = points[i + 1].timestamp if i + 1 < len(points) else start
-            weight = max((end - start).total_seconds(), 1.0) if i + 1 < len(points) else 1.0
-            weighted_sum += point.yes_prob * weight
-            weight_total += weight
-
-        fair_prob = weighted_sum / weight_total if weight_total > 0 else market.implied_yes_prob
+        fair_prob = time_weighted_average([(p.timestamp, p.yes_prob) for p in points])
         fair_prob = min(max(fair_prob, 0.01), 0.99)
 
         # Confidence grows with sample size and pool depth (a price move
-        # backed by real money on a well-sampled market is more likely
-        # to be "correct" than a swing on a market with 2 bets total).
+        # backed by real money — ours or the real exchange's — on a
+        # well-sampled market is more likely to be "correct" than a swing
+        # on a market with barely any history).
         sample_conf = min(1.0, len(points) / 20)
         depth_conf = min(1.0, market.total_pool / 500)
         confidence = round(0.5 * sample_conf + 0.5 * depth_conf, 3)
 
         drift = fair_prob - market.implied_yes_prob
+        source_label = "the real market's" if using_external else "this pool's"
         rationale = (
-            f"Time-weighted average price ({fair_prob:.2f}) differs from the current "
-            f"price ({market.implied_yes_prob:.2f}) by {abs(drift):.2f}, based on "
+            f"Time-weighted average of {source_label} price ({fair_prob:.2f}) differs from "
+            f"the current price ({market.implied_yes_prob:.2f}) by {abs(drift):.2f}, based on "
             f"{len(points)} price snapshots and ${market.total_pool:.0f} of pooled stake."
         )
         return Estimate(fair_prob=fair_prob, confidence=confidence, estimator=self.name,

@@ -1,3 +1,10 @@
+import os
+
+# Must be set before `app.config.settings` is instantiated (first import of
+# app.main below) — disables the ingest scheduler so test runs never make
+# live network calls to Polymarket/Kalshi.
+os.environ.setdefault("SCHEDULER_ENABLED", "false")
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine

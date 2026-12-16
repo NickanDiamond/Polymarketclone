@@ -67,9 +67,18 @@ class Market(Base):
     category = Column(String, default="general", index=True)
 
     # Optional hook for the ExternalOddsEstimator: a key the odds provider
-    # would recognize (e.g. a team/event id). Left blank for markets that
-    # only use the offline drift estimator.
-    external_ref = Column(String, nullable=True)
+    # would recognize (e.g. a team/event id). Also doubles as the ingested
+    # market's id/ticker on its source exchange (Polymarket condition id,
+    # Kalshi ticker) — combined with `source` it's the upsert key ingest.py
+    # uses to avoid creating duplicate rows on every poll.
+    external_ref = Column(String, nullable=True, index=True)
+
+    # "local" (hand-seeded/demo), "polymarket", or "kalshi". Ingested
+    # markets get their yes_pool/no_pool *seeded* once from the real
+    # exchange's price at creation time — after that, local betting is
+    # what moves the price, independent of the real market. See
+    # services/ingest.py.
+    source = Column(String, nullable=False, default="local", index=True)
 
     yes_pool = Column(Float, nullable=False, default=0.0)
     no_pool = Column(Float, nullable=False, default=0.0)
@@ -84,6 +93,9 @@ class Market(Base):
     bets = relationship("Bet", back_populates="market")
     price_points = relationship(
         "PricePoint", back_populates="market", order_by="PricePoint.timestamp"
+    )
+    external_price_points = relationship(
+        "ExternalPricePoint", back_populates="market", order_by="ExternalPricePoint.timestamp"
     )
 
     @property
@@ -142,3 +154,27 @@ class PricePoint(Base):
     timestamp = Column(DateTime, default=datetime.utcnow, index=True)
 
     market = relationship("Market", back_populates="price_points")
+
+
+class ExternalPricePoint(Base):
+    """A time-series snapshot of a REAL exchange's reported price for an
+    ingested market (source="polymarket" or "kalshi") — e.g. Polymarket's
+    CLOB mid-price or Kalshi's last trade price, converted to a 0-1 YES
+    probability.
+
+    This is kept separate from PricePoint (which tracks *our own* pooled
+    price, driven only by local bets) so the two never get mixed: for an
+    ingested market, PricePoint reflects what our users think, while
+    ExternalPricePoint reflects what the real market thinks. The EV
+    engine's HistoricalDriftEstimator and the backtest script both read
+    this table for ingested markets.
+    """
+
+    __tablename__ = "external_price_points"
+
+    id = Column(Integer, primary_key=True, index=True)
+    market_id = Column(Integer, ForeignKey("markets.id"), nullable=False)
+    yes_prob = Column(Float, nullable=False)
+    timestamp = Column(DateTime, nullable=False, index=True)
+
+    market = relationship("Market", back_populates="external_price_points")
