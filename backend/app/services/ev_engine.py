@@ -94,6 +94,24 @@ def time_weighted_average(timestamped_probs: list[tuple]) -> float:
     return weighted_sum / weight_total if weight_total > 0 else ordered[-1][1]
 
 
+def current_price(market: Market) -> float:
+    """The price actually being evaluated against for EV/edge purposes.
+
+    For an ingested market, this is the real exchange's own latest
+    reported quote (ExternalPricePoint) — our local pool is only ever
+    *seeded* once at ingest time and, absent local betting, never moves
+    again (see Market.source docstring), so comparing against
+    `implied_yes_prob` would just be comparing real price history
+    against "whatever the price happened to be on ingest day," flagging
+    every ingested market as mispriced purely because time passed. Falls
+    back to the pooled price for local markets, and for an ingested
+    market with no recorded external quote yet.
+    """
+    if market.source != "local" and market.external_price_points:
+        return market.external_price_points[-1].yes_prob
+    return market.implied_yes_prob
+
+
 class HistoricalDriftEstimator(FairValueEstimator):
     """Time-weighted average price vs. current price, in thin markets.
 
@@ -126,20 +144,31 @@ class HistoricalDriftEstimator(FairValueEstimator):
         fair_prob = time_weighted_average([(p.timestamp, p.yes_prob) for p in points])
         fair_prob = min(max(fair_prob, 0.01), 0.99)
 
-        # Confidence grows with sample size and pool depth (a price move
-        # backed by real money — ours or the real exchange's — on a
-        # well-sampled market is more likely to be "correct" than a swing
-        # on a market with barely any history).
+        price = current_price(market)
         sample_conf = min(1.0, len(points) / 20)
-        depth_conf = min(1.0, market.total_pool / 500)
-        confidence = round(0.5 * sample_conf + 0.5 * depth_conf, 3)
+        if using_external:
+            # Pool depth is a synthetic seed for an ingested market (see
+            # Market.source docstring) — it reflects nothing about the
+            # real market's actual liquidity, so letting it blend into
+            # confidence just makes every ingested market look maximally
+            # confident. Lean on sample size (how much real exchange
+            # history we've actually collected) instead.
+            confidence = round(sample_conf, 3)
+        else:
+            # For a local, bet-driven market, pool depth really is real
+            # money, so it's a meaningful confidence signal: a price move
+            # backed by real stake is more likely "correct" than a swing
+            # on a market with barely any action.
+            depth_conf = min(1.0, market.total_pool / 500)
+            confidence = round(0.5 * sample_conf + 0.5 * depth_conf, 3)
 
-        drift = fair_prob - market.implied_yes_prob
+        drift = fair_prob - price
         source_label = "the real market's" if using_external else "this pool's"
         rationale = (
             f"Time-weighted average of {source_label} price ({fair_prob:.2f}) differs from "
-            f"the current price ({market.implied_yes_prob:.2f}) by {abs(drift):.2f}, based on "
-            f"{len(points)} price snapshots and ${market.total_pool:.0f} of pooled stake."
+            f"the current price ({price:.2f}) by {abs(drift):.2f}, based on "
+            f"{len(points)} price snapshots"
+            + (f" and ${market.total_pool:.0f} of pooled stake." if not using_external else ".")
         )
         return Estimate(fair_prob=fair_prob, confidence=confidence, estimator=self.name,
                          rationale=rationale)
@@ -205,8 +234,8 @@ class ExternalOddsEstimator(FairValueEstimator):
         confidence = min(1.0, len(implied_probs) / 5)  # more books quoting = more confidence
         rationale = (
             f"Devigged consensus from {len(implied_probs)} sportsbook quote(s) puts fair "
-            f"probability at {fair_prob:.2f}, vs. this market's pooled price of "
-            f"{market.implied_yes_prob:.2f}."
+            f"probability at {fair_prob:.2f}, vs. this market's current price of "
+            f"{current_price(market):.2f}."
         )
         return Estimate(fair_prob=fair_prob, confidence=confidence, estimator=self.name,
                          rationale=rationale)
@@ -236,7 +265,7 @@ def evaluate_market(db: Session, market: Market) -> dict | None:
     if best is None:
         return None
 
-    price = market.implied_yes_prob
+    price = current_price(market)
     ev_yes = _ev_per_dollar(best.fair_prob, price)
     ev_no = _ev_per_dollar(1 - best.fair_prob, 1 - price)
 

@@ -24,6 +24,30 @@ variants, skips rather than crashes on anything unexpected) and every
 per-market failure is caught individually so one bad record never kills
 the whole batch — but if the admin ingest endpoint logs parse warnings
 after a real deploy, that's the first place to look.
+
+Lessons from an earlier review pass, now fixed here (see git history /
+README "Backtest" section for the full writeup of each):
+
+  * Market.close_time is now actually stored (it was being parsed but
+    silently dropped) — the backtest anchors on it instead of
+    resolved_at, since resolved_at only records when *our own scheduler*
+    noticed a resolution, which can be long after the real close and
+    would otherwise leak look-ahead bias into the backtest.
+  * A closed Polymarket market only gets an inferred resolved_outcome
+    when its final price has clearly converged (<=0.02 or >=0.98) — a
+    merely-closed-for-trading price sitting at, say, 0.6 is not a
+    reliable stand-in for the real resolution and is left unresolved
+    (status CLOSED) rather than guessed.
+  * YES-side detection requires the outcome labels to literally be
+    {"yes", "no"} — it no longer falls back to "assume index 0 is YES"
+    for a market that isn't really framed as binary Yes/No, which used
+    to mislabel things like two-team matchups.
+  * fetch_polymarket_markets paginates (ordered by volume) instead of
+    pulling a single page of 100 arbitrarily-ordered markets.
+  * fetch_kalshi_markets scans open + closed + settled status, not just
+    open — a market we're already tracking stops showing up in an
+    open-only listing the instant it closes, so an open-only scan can
+    never actually observe (or locally resolve) a transition.
 """
 
 import json
@@ -58,6 +82,32 @@ def _maybe_json(value):
     return value
 
 
+def _parse_timestamp(value) -> datetime | None:
+    """Best-effort parse of a timestamp field from either exchange into a
+    naive UTC datetime. Returns None rather than raising on anything
+    missing or unparseable — a market just won't have a usable close_time
+    (and so won't be eligible for the backtest) rather than crashing the
+    ingest run.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc).replace(tzinfo=None)
+        except (ValueError, OverflowError, OSError):
+            return None
+    if isinstance(value, str):
+        try:
+            return (
+                datetime.fromisoformat(value.replace("Z", "+00:00"))
+                .astimezone(timezone.utc)
+                .replace(tzinfo=None)
+            )
+        except ValueError:
+            return None
+    return None
+
+
 # ---------------------------------------------------------------------
 # Polymarket
 # ---------------------------------------------------------------------
@@ -74,12 +124,15 @@ def parse_polymarket_market(raw: dict) -> dict | None:
     if len(outcomes) != 2 or len(prices) != 2:
         return None  # not a binary YES/NO market (or malformed) — skip it
 
-    # Outcomes are usually already ["Yes", "No"] in that order, but don't
-    # assume it — find the YES index explicitly.
-    try:
-        yes_index = next(i for i, o in enumerate(outcomes) if str(o).strip().lower() == "yes")
-    except StopIteration:
-        yes_index = 0  # fall back to position 0 rather than dropping the market
+    # Require the outcome labels to actually BE a Yes/No pair rather than
+    # just "two outcomes" — a two-team matchup or a threshold market also
+    # has exactly two outcomes, and silently treating position 0 as "YES"
+    # for those mislabels them. Skip anything that isn't unambiguously
+    # Yes/No rather than guess.
+    labels = {str(o).strip().lower() for o in outcomes}
+    if labels != {"yes", "no"}:
+        return None
+    yes_index = next(i for i, o in enumerate(outcomes) if str(o).strip().lower() == "yes")
 
     try:
         yes_prob = float(prices[yes_index])
@@ -97,11 +150,22 @@ def parse_polymarket_market(raw: dict) -> dict | None:
     closed = bool(raw.get("closed"))
     resolved_outcome = None
     if closed:
-        # Settled binary markets converge to ~1.0 / ~0.0; treat the YES
-        # side as the winner if its final price is clearly the higher one.
-        resolved_outcome = Outcome.YES if yes_prob >= 0.5 else Outcome.NO
+        # "Closed" only means trading has stopped — it does NOT mean the
+        # market has actually settled with a known winner (that can lag
+        # behind closing, e.g. pending an oracle/UMA resolution). Only
+        # trust the final price as a stand-in for the real outcome when
+        # it has clearly converged; a closed-but-still-ambiguous price
+        # (say, 0.6) is left unresolved rather than guessed, so we don't
+        # auto-pay out local bets on a wrong assumption.
+        if yes_prob >= 0.98:
+            resolved_outcome = Outcome.YES
+        elif yes_prob <= 0.02:
+            resolved_outcome = Outcome.NO
 
-    close_time = raw.get("endDate") or raw.get("end_date")
+    close_time = (
+        raw.get("closedTime") or raw.get("closed_time")
+        or raw.get("endDate") or raw.get("end_date")
+    )
 
     return {
         "external_ref": str(external_ref),
@@ -116,32 +180,51 @@ def parse_polymarket_market(raw: dict) -> dict | None:
     }
 
 
-def fetch_polymarket_markets(limit: int = 100, closed: bool = False) -> list[dict]:
-    """One page of Gamma API markets. `closed=True` fetches resolved
-    markets instead of active ones (used by the backtest's backfill, and
-    to catch markets that closed between polls).
+def fetch_polymarket_markets(limit: int = 100, closed: bool = False,
+                              max_pages: int = 5) -> list[dict]:
+    """Paginated Gamma API markets, ordered by volume (highest first) so
+    a capped number of pages still covers the markets that actually
+    matter rather than whatever the API's default ordering happens to
+    return. `closed=True` fetches resolved markets instead of active ones
+    (used by the backtest's backfill, and to catch markets that closed
+    between polls).
     """
-    try:
-        resp = httpx.get(
-            POLYMARKET_GAMMA_URL,
-            params={"limit": limit, "closed": str(closed).lower()},
-            timeout=HTTP_TIMEOUT,
-        )
-        resp.raise_for_status()
-        raw_markets = resp.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("Polymarket markets fetch failed: %s", exc)
-        return []
-
-    parsed = []
-    for raw in raw_markets:
+    parsed: list[dict] = []
+    offset = 0
+    for _ in range(max_pages):
         try:
-            p = parse_polymarket_market(raw)
-        except Exception as exc:  # noqa: BLE001 — one bad record shouldn't kill the batch
-            logger.warning("Skipping unparseable Polymarket market %r: %s", raw.get("id"), exc)
-            continue
-        if p:
-            parsed.append(p)
+            resp = httpx.get(
+                POLYMARKET_GAMMA_URL,
+                params={
+                    "limit": limit,
+                    "offset": offset,
+                    "closed": str(closed).lower(),
+                    "order": "volume",
+                    "ascending": "false",
+                },
+                timeout=HTTP_TIMEOUT,
+            )
+            resp.raise_for_status()
+            raw_markets = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Polymarket markets fetch failed at offset %d: %s", offset, exc)
+            break
+
+        if not raw_markets:
+            break
+
+        for raw in raw_markets:
+            try:
+                p = parse_polymarket_market(raw)
+            except Exception as exc:  # noqa: BLE001 — one bad record shouldn't kill the batch
+                logger.warning("Skipping unparseable Polymarket market %r: %s", raw.get("id"), exc)
+                continue
+            if p:
+                parsed.append(p)
+
+        if len(raw_markets) < limit:
+            break  # short page — that was the last one
+        offset += limit
     return parsed
 
 
@@ -212,38 +295,55 @@ def parse_kalshi_market(raw: dict) -> dict | None:
         "yes_prob": max(0.0, min(1.0, yes_prob)),
         "closed": closed,
         "resolved_outcome": resolved_outcome,
-        "close_time": raw.get("close_time"),
+        "close_time": raw.get("close_time") or raw.get("expiration_time"),
     }
 
 
-def fetch_kalshi_markets(max_pages: int = 5, limit: int = 100) -> list[dict]:
-    """Cursor-paginated /markets listing, parsed and flattened."""
-    parsed = []
-    cursor = None
-    for _ in range(max_pages):
-        params = {"limit": limit, "status": "open"}
-        if cursor:
-            params["cursor"] = cursor
-        try:
-            resp = httpx.get(f"{KALSHI_BASE_URL}/markets", params=params, timeout=HTTP_TIMEOUT)
-            resp.raise_for_status()
-            data = resp.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("Kalshi markets fetch failed: %s", exc)
-            break
+def fetch_kalshi_markets(
+    max_pages: int = 5, limit: int = 100,
+    statuses: tuple[str, ...] = ("open", "closed", "settled"),
+) -> list[dict]:
+    """Cursor-paginated /markets listing, parsed and flattened.
 
-        for raw in data.get("markets", []):
+    Scans multiple statuses rather than just "open": once a market we're
+    already tracking stops being "open" it would never appear in an
+    open-only listing again, so an open-only scan can observe a market
+    being created but can never observe it closing or settling — our own
+    close/resolve handling in _upsert_market would simply never fire.
+    """
+    parsed: list[dict] = []
+    seen_refs: set[str] = set()
+    for status in statuses:
+        cursor = None
+        for _ in range(max_pages):
+            params = {"limit": limit, "status": status}
+            if cursor:
+                params["cursor"] = cursor
             try:
-                p = parse_kalshi_market(raw)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Skipping unparseable Kalshi market %r: %s", raw.get("ticker"), exc)
-                continue
-            if p:
-                parsed.append(p)
+                resp = httpx.get(f"{KALSHI_BASE_URL}/markets", params=params, timeout=HTTP_TIMEOUT)
+                resp.raise_for_status()
+                data = resp.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("Kalshi markets fetch failed (status=%s): %s", status, exc)
+                break
 
-        cursor = data.get("cursor")
-        if not cursor:
-            break
+            raw_markets = data.get("markets", [])
+            if not raw_markets:
+                break
+
+            for raw in raw_markets:
+                try:
+                    p = parse_kalshi_market(raw)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Skipping unparseable Kalshi market %r: %s", raw.get("ticker"), exc)
+                    continue
+                if p and p["external_ref"] not in seen_refs:
+                    seen_refs.add(p["external_ref"])
+                    parsed.append(p)
+
+            cursor = data.get("cursor")
+            if not cursor:
+                break
     return parsed
 
 
@@ -295,6 +395,11 @@ def _upsert_market(db: Session, source: str, parsed: dict) -> Market:
         .first()
     )
 
+    # The real exchange's own close/settlement timestamp — this is what
+    # the backtest anchors its snapshot on (never resolved_at, which only
+    # records when our own scheduler happened to notice the resolution).
+    close_time = _parse_timestamp(parsed.get("close_time"))
+
     if market is None:
         market = Market(
             source=source,
@@ -303,6 +408,7 @@ def _upsert_market(db: Session, source: str, parsed: dict) -> Market:
             title=parsed["title"],
             description=parsed["description"],
             category=parsed["category"],
+            close_time=close_time,
             # Seed the pool so our implied price starts at the real
             # exchange's price — see the Market.source docstring.
             yes_pool=round(parsed["yes_prob"] * SEED_POOL_TOTAL, 2),
@@ -316,6 +422,8 @@ def _upsert_market(db: Session, source: str, parsed: dict) -> Market:
         market.title = parsed["title"]
         market.description = parsed["description"]
         market.category = parsed["category"]
+        if close_time is not None:
+            market.close_time = close_time
 
     db.add(ExternalPricePoint(
         market_id=market.id,

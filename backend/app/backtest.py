@@ -10,7 +10,17 @@ writeup):
   1. For each resolved market ingested from Polymarket/Kalshi with at
      least MIN_POINTS of recorded ExternalPricePoint history from before
      the snapshot cutoff:
-  2. Snapshot time = resolved_at - `--snapshot-hours` (default 24h).
+  2. Snapshot time = close_time - `--snapshot-hours` (default 24h), where
+     close_time is the real exchange's own reported close/settlement
+     timestamp (captured by ingest.py at ingest time) — deliberately NOT
+     resolved_at, which only records when *our own scheduler* happened to
+     poll and notice the resolution. A market can be ingested long after
+     it actually closed (e.g. the first time we ever see it is already in
+     Polymarket/Kalshi's closed-markets listing), in which case resolved_at
+     could be weeks after the real event; anchoring on it would let the
+     "snapshot" include price history from after the real resolution —
+     textbook look-ahead bias, just laundered through processing delay
+     instead of an obvious off-by-one.
   3. Truncate that market's price history to points at or before the
      snapshot — this is the look-ahead-bias guard: the engine (and the
      "raw market price" baseline) only ever sees data a real bettor
@@ -52,10 +62,13 @@ def brier_score(prob: float, outcome: float) -> float:
 
 
 def backtest_market(market: Market, snapshot_hours: int) -> dict | None:
-    if market.resolved_outcome is None or market.resolved_at is None:
+    # close_time (not resolved_at!) anchors the snapshot — see the module
+    # docstring for why. A market without a close_time we could parse at
+    # ingest just isn't eligible for the backtest.
+    if market.resolved_outcome is None or market.close_time is None:
         return None
 
-    snapshot_time = market.resolved_at - timedelta(hours=snapshot_hours)
+    snapshot_time = market.close_time - timedelta(hours=snapshot_hours)
     points: list[ExternalPricePoint] = [
         p for p in market.external_price_points if p.timestamp <= snapshot_time
     ]
@@ -167,7 +180,7 @@ def summarize(results: list[dict], snapshot_hours: int) -> str:
         "| Market | Snapshot price | Engine estimate | Outcome | Suggested bet | EV/$ | Profit |",
         "|---|---|---|---|---|---|---|",
     ]
-    for r in sorted(results, key=lambda r: r["market"].resolved_at or datetime.min):
+    for r in sorted(results, key=lambda r: r["market"].close_time or datetime.min):
         m = r["market"]
         lines.append(
             f"| {m.title[:60]} | {r['market_price']:.2f} | {r['fair_prob']:.2f} | "

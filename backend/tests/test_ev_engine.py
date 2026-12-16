@@ -139,6 +139,54 @@ def test_drift_estimator_falls_back_to_local_history_when_external_is_thin(db_se
     assert "this pool's" in result.rationale
 
 
+def test_evaluate_market_uses_latest_external_price_not_stale_pool(db_session):
+    # Pool was seeded at ingest when the real price was 0.5 (yes_pool=
+    # no_pool=500), but the real market has since moved to, and sat
+    # steadily at, 0.8. Comparing against the frozen pool price (0.5)
+    # would flag a huge "edge" that's really just time passing; comparing
+    # against the latest real price (0.8) correctly finds no edge, since
+    # that IS what the steady history says too.
+    global _counter
+    _counter += 1
+    market = Market(slug=f"stale-pool-{_counter}", title="Stale pool market",
+                     source="polymarket", external_ref=f"stale-{_counter}",
+                     yes_pool=500, no_pool=500)
+    db_session.add(market)
+    db_session.commit()
+    db_session.refresh(market)
+
+    start = datetime.utcnow() - timedelta(days=5)
+    for i in range(12):
+        db_session.add(ExternalPricePoint(
+            market_id=market.id, yes_prob=0.8,
+            timestamp=start + timedelta(hours=i * 6),
+        ))
+    db_session.commit()
+    db_session.refresh(market)
+
+    # No real edge: the steady history and the latest real price agree
+    # (both ~0.8), so there's nothing to recommend — up to floating-point
+    # noise from the time-weighted average, which can round to a
+    # razor-thin non-zero EV without being a real signal.
+    rec = evaluate_market(db_session, market)
+    if rec is not None:
+        assert abs(rec["expected_value_per_dollar"]) < 1e-6
+        assert abs(rec["edge"]) < 1e-6
+
+
+def test_drift_estimator_external_confidence_ignores_pool_depth(db_session):
+    # Even with a large synthetic pool, confidence for an ingested market
+    # should come from sample size alone, not be maxed out by pool depth.
+    market = _market_with_external_history(db_session, yes_pool=10_000, no_pool=10_000,
+                                            history_prob=0.5, n_points=4)
+    estimator = HistoricalDriftEstimator()
+    result = estimator.estimate(db_session, market)
+    assert result is not None
+    # 4/20 = 0.2 sample confidence; would be far higher (up to 1.0) if
+    # pool depth (10,000) were blended in like it is for local markets.
+    assert result.confidence == 0.2
+
+
 def test_get_recommendations_only_includes_open_markets(db_session):
     open_market = _market_with_history(db_session, yes_pool=900, no_pool=100, history_prob=0.5,
                                         n_points=12, status=MarketStatus.OPEN)

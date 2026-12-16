@@ -10,19 +10,21 @@ def _resolved_market(db_session, *, outcome: Outcome, snapshot_price: float,
     long stretch, then moved to `snapshot_price` right before the 24h
     snapshot cutoff, then (crucially) kept moving *after* the cutoff —
     the post-cutoff points exist specifically to prove the backtest
-    ignores them (no look-ahead).
+    ignores them (no look-ahead). close_time == resolved_at == now here;
+    test_backtest_anchors_on_close_time_not_ingestion_time below is what
+    actually exercises the case where those two differ.
     """
     now = datetime.utcnow()
     market = Market(
         slug="backtest-market", title="Backtest market", source="polymarket",
         external_ref="bt-1", status=MarketStatus.RESOLVED,
-        resolved_outcome=outcome, resolved_at=now,
+        resolved_outcome=outcome, resolved_at=now, close_time=now,
     )
     db_session.add(market)
     db_session.commit()
     db_session.refresh(market)
 
-    # Steady history well before the snapshot (resolved_at - 24h).
+    # Steady history well before the snapshot (close_time - 24h).
     start = now - timedelta(days=5)
     for i in range(10):
         db_session.add(ExternalPricePoint(
@@ -70,10 +72,60 @@ def test_backtest_engine_beats_market_when_history_pulls_toward_truth(db_session
     assert result["profit"] > 0  # it bet YES and YES won
 
 
+def test_backtest_anchors_on_close_time_not_ingestion_time(db_session):
+    """Simulates ingesting an already-old, already-resolved market: our
+    scheduler only noticed and locally resolved it (resolved_at) long
+    after the market's real close_time. The snapshot must be anchored on
+    close_time, not resolved_at — otherwise a late-arriving,
+    already-converged price point recorded between the real close and
+    our noticing it would leak into what's supposed to be a
+    pre-resolution snapshot.
+    """
+    now = datetime.utcnow()
+    real_close = now - timedelta(days=60)
+    noticed_at = now  # our scheduler only just ingested + resolved it today
+
+    market = Market(
+        slug="old-resolved-market", title="Old market", source="polymarket",
+        external_ref="old-1", status=MarketStatus.RESOLVED,
+        resolved_outcome=Outcome.YES, resolved_at=noticed_at, close_time=real_close,
+    )
+    db_session.add(market)
+    db_session.commit()
+    db_session.refresh(market)
+
+    # Genuine pre-close history, steady at 0.4.
+    start = real_close - timedelta(days=5)
+    for i in range(10):
+        db_session.add(ExternalPricePoint(
+            market_id=market.id, yes_prob=0.4,
+            timestamp=start + timedelta(hours=i * 6),
+        ))
+    # A converged, post-resolution price our scheduler picked up on a
+    # much later poll — timestamped well after the real close, but still
+    # before `resolved_at` since ingestion/resolution lag behind it. If
+    # the backtest anchored on resolved_at instead of close_time, this
+    # point would leak into the "pre-snapshot" window.
+    db_session.add(ExternalPricePoint(
+        market_id=market.id, yes_prob=0.99,
+        timestamp=real_close + timedelta(days=30),
+    ))
+    db_session.commit()
+    db_session.refresh(market)
+
+    result = backtest_market(market, snapshot_hours=24)
+
+    assert result is not None
+    assert result["snapshot_time"] == real_close - timedelta(hours=24)
+    assert result["n_points"] == 10
+    assert result["market_price"] == 0.4  # not the leaked 0.99
+
+
 def test_backtest_returns_none_with_insufficient_history(db_session):
     now = datetime.utcnow()
     market = Market(slug="thin-market", title="Thin", source="kalshi", external_ref="thin-1",
-                     status=MarketStatus.RESOLVED, resolved_outcome=Outcome.YES, resolved_at=now)
+                     status=MarketStatus.RESOLVED, resolved_outcome=Outcome.YES, resolved_at=now,
+                     close_time=now)
     db_session.add(market)
     db_session.commit()
     db_session.refresh(market)
@@ -90,6 +142,27 @@ def test_backtest_skips_unresolved_markets(db_session):
     market = Market(slug="open-market", title="Still open", source="polymarket",
                      external_ref="open-1")
     db_session.add(market)
+    db_session.commit()
+    assert backtest_market(market, snapshot_hours=24) is None
+
+
+def test_backtest_skips_resolved_markets_without_close_time(db_session):
+    # Resolved, but we never captured a usable close_time at ingest (e.g.
+    # the exchange's timestamp field didn't parse) — can't safely anchor
+    # a snapshot, so this market just isn't eligible rather than falling
+    # back to resolved_at.
+    now = datetime.utcnow()
+    market = Market(slug="no-close-time", title="No close time", source="polymarket",
+                     external_ref="nct-1", status=MarketStatus.RESOLVED,
+                     resolved_outcome=Outcome.YES, resolved_at=now, close_time=None)
+    db_session.add(market)
+    db_session.commit()
+    db_session.refresh(market)
+    for i in range(5):
+        db_session.add(ExternalPricePoint(
+            market_id=market.id, yes_prob=0.5,
+            timestamp=now - timedelta(days=5) + timedelta(hours=i * 6),
+        ))
     db_session.commit()
     assert backtest_market(market, snapshot_hours=24) is None
 

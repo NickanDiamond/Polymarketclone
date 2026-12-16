@@ -4,9 +4,16 @@ hitting the live APIs (no network in CI, and no guarantee the sandbox
 this was built in could even reach them). See ingest.py's module
 docstring for the caveat about verifying field names against a real
 deploy.
+
+Also covers fetch_polymarket_markets / fetch_kalshi_markets' pagination
+logic with monkeypatched httpx.get, since that's plain control flow we
+can verify without the network.
 """
 
+from datetime import datetime
+
 from app.models import Outcome
+from app.services import ingest
 from app.services.ingest import parse_kalshi_market, parse_polymarket_market
 
 # ---------------------------------------------------------------------
@@ -93,6 +100,50 @@ def test_parse_polymarket_market_skips_non_binary():
     assert parse_polymarket_market(raw) is None
 
 
+def test_parse_polymarket_market_skips_two_outcome_non_yes_no():
+    # Exactly two outcomes, but not actually a Yes/No framing (e.g. a
+    # two-team matchup) — must not be silently mislabeled by assuming
+    # position 0 is "YES".
+    raw = {
+        "conditionId": "0xteam",
+        "question": "Team A vs. Team B",
+        "outcomes": '["Team A", "Team B"]',
+        "outcomePrices": '["0.55", "0.45"]',
+        "clobTokenIds": '["1", "2"]',
+        "closed": False,
+    }
+    assert parse_polymarket_market(raw) is None
+
+
+def test_parse_polymarket_market_closed_ambiguous_price_leaves_unresolved():
+    # Closed-for-trading is not the same as settled — a price that hasn't
+    # clearly converged to 0 or 1 shouldn't be guessed as a resolution.
+    raw = {
+        "conditionId": "0xabc",
+        "question": "Closed but not yet settled",
+        "outcomes": '["Yes", "No"]',
+        "outcomePrices": '["0.6", "0.4"]',
+        "clobTokenIds": '["1", "2"]',
+        "closed": True,
+    }
+    parsed = parse_polymarket_market(raw)
+    assert parsed["closed"] is True
+    assert parsed["resolved_outcome"] is None
+
+
+def test_parse_polymarket_market_prefers_closed_time_over_end_date():
+    raw = {
+        "conditionId": "0xabc",
+        "question": "Q",
+        "outcomes": '["Yes", "No"]',
+        "outcomePrices": '["0.5", "0.5"]',
+        "endDate": "2027-01-01T00:00:00Z",
+        "closedTime": "2026-06-15T12:00:00Z",
+    }
+    parsed = parse_polymarket_market(raw)
+    assert parsed["close_time"] == "2026-06-15T12:00:00Z"
+
+
 def test_parse_polymarket_market_skips_missing_condition_id():
     raw = {
         "question": "No id",
@@ -162,3 +213,118 @@ def test_parse_kalshi_market_skips_missing_ticker():
 
 def test_parse_kalshi_market_skips_missing_price():
     assert parse_kalshi_market({"ticker": "ABC"}) is None
+
+
+# ---------------------------------------------------------------------
+# Fetch pagination (httpx.get monkeypatched — no network)
+# ---------------------------------------------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._payload
+
+
+def test_fetch_polymarket_markets_paginates_until_short_page(monkeypatch):
+    calls = []
+
+    def _binary(ref):
+        return {
+            "conditionId": ref, "question": ref,
+            "outcomes": '["Yes", "No"]', "outcomePrices": '["0.5", "0.5"]',
+            "clobTokenIds": '["1", "2"]',
+        }
+
+    pages = {
+        0: [_binary("a"), _binary("b")],
+        2: [_binary("c")],  # short page — this is the last one
+    }
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(dict(params))
+        return _FakeResponse(pages.get(params["offset"], []))
+
+    monkeypatch.setattr(ingest.httpx, "get", fake_get)
+    markets = ingest.fetch_polymarket_markets(limit=2, max_pages=5)
+
+    assert [m["external_ref"] for m in markets] == ["a", "b", "c"]
+    assert len(calls) == 2  # stopped after the short page, never asked for offset=4
+    assert calls[0]["order"] == "volume"
+
+
+def test_fetch_polymarket_markets_stops_at_max_pages(monkeypatch):
+    def _binary(ref):
+        return {
+            "conditionId": ref, "question": ref,
+            "outcomes": '["Yes", "No"]', "outcomePrices": '["0.5", "0.5"]',
+        }
+
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(params["offset"])
+        # Always a full page — would paginate forever without max_pages.
+        return _FakeResponse([_binary(f"m{params['offset']}")])
+
+    monkeypatch.setattr(ingest.httpx, "get", fake_get)
+    markets = ingest.fetch_polymarket_markets(limit=1, max_pages=3)
+
+    assert len(markets) == 3
+    assert calls == [0, 1, 2]
+
+
+def test_fetch_kalshi_markets_scans_open_closed_and_settled(monkeypatch):
+    seen_statuses = []
+
+    by_status = {
+        "open": {"markets": [{"ticker": "OPEN-1", "last_price": 50, "status": "active"}]},
+        "closed": {"markets": [{"ticker": "CLOSED-1", "last_price": 80, "status": "closed"}]},
+        "settled": {"markets": [{"ticker": "SETTLED-1", "last_price": 100,
+                                  "status": "settled", "result": "yes"}]},
+    }
+
+    def fake_get(url, params=None, timeout=None):
+        seen_statuses.append(params["status"])
+        return _FakeResponse(by_status.get(params["status"], {"markets": []}))
+
+    monkeypatch.setattr(ingest.httpx, "get", fake_get)
+    markets = ingest.fetch_kalshi_markets()
+
+    assert {"open", "closed", "settled"}.issubset(set(seen_statuses))
+    tickers = {m["external_ref"] for m in markets}
+    assert tickers == {"OPEN-1", "CLOSED-1", "SETTLED-1"}
+
+
+# ---------------------------------------------------------------------
+# _upsert_market actually persists close_time
+# ---------------------------------------------------------------------
+
+
+def test_upsert_market_stores_close_time_on_create(db_session):
+    parsed = {
+        "external_ref": "0xclose", "title": "T", "description": "", "category": "general",
+        "yes_prob": 0.5, "closed": False, "resolved_outcome": None,
+        "close_time": "2026-06-15T12:00:00Z",
+    }
+    market = ingest._upsert_market(db_session, "polymarket", parsed)
+    assert market.close_time == datetime(2026, 6, 15, 12, 0, 0)
+
+
+def test_upsert_market_refreshes_close_time_on_update(db_session):
+    first = {
+        "external_ref": "0xupdate", "title": "T", "description": "", "category": "general",
+        "yes_prob": 0.5, "closed": False, "resolved_outcome": None,
+        "close_time": "2026-06-15T12:00:00Z",
+    }
+    ingest._upsert_market(db_session, "polymarket", first)
+    db_session.commit()
+
+    second = dict(first, close_time="2026-07-01T00:00:00Z")
+    market = ingest._upsert_market(db_session, "polymarket", second)
+    assert market.close_time == datetime(2026, 7, 1, 0, 0, 0)

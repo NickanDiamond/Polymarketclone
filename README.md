@@ -56,7 +56,7 @@ backend/
     backtest.py                CLI: grades the engine against resolved markets
     seed.py                    demo users + local markets + simulated betting history
   tests/                      pytest suite (auth, betting math, EV engine, ingest
-                               parsing, backtest math — 41 tests, no live network)
+                               parsing, backtest math — 53 tests, no live network)
 frontend/
   src/
     pages/                     Markets, MarketDetail, Recommendations, Portfolio, auth
@@ -109,13 +109,19 @@ source .venv/bin/activate
 pytest
 ```
 
-41 tests covering auth, market/bet creation, insufficient-balance
+53 tests covering auth, market/bet creation, insufficient-balance
 rejection, pari-mutuel payout math, the EV engine's estimator logic
-(including a synthetic "whipsawed price" scenario and ingested-market
-history), Polymarket/Kalshi response parsing against fixture JSON, the
-admin ingest endpoint's auth, and the backtest's Brier-score math and
-look-ahead-bias guard. None of this hits a live network — see "A note on
-verifying the ingest code" below.
+(including a synthetic "whipsawed price" scenario, ingested-market
+history, and that confidence/price comparisons use the real exchange's
+latest quote rather than a stale seeded pool), Polymarket/Kalshi
+response parsing and fetch pagination against fixture JSON (including
+that an ambiguous closed price is left unresolved and that a two-outcome
+non-Yes/No market is skipped rather than mislabeled), the admin ingest
+endpoint's auth, and the backtest's Brier-score math and look-ahead-bias
+guard (including a regression test proving the snapshot anchors on the
+real close time, not on when our own scheduler noticed the resolution).
+None of this hits a live network — see "A note on verifying the ingest
+code" below.
 
 ## How the market mechanics work
 
@@ -149,10 +155,39 @@ whether your users or the real market end up more accurate). Every poll
 also appends the real exchange's current price to a separate
 `ExternalPricePoint` table, which is what the EV engine and the backtest
 read for "past prices" on an ingested market — not the pool, which has
-no history for a market nobody's bet on yet. When Polymarket/Kalshi mark
-a market closed/settled with a clear result, ingest calls the same
-`resolve_market()` used for manually-resolved markets, so local bets pay
-out correctly without any admin action.
+no history for a market nobody's bet on yet. The exchange's own reported
+close/settlement timestamp is also captured onto `Market.close_time` at
+ingest — this matters for the backtest (see below).
+
+A market only gets auto-resolved when we're actually confident we know
+the winner, not just because the exchange marked it "closed":
+
+- **Polymarket** marks a market `closed` the moment trading stops, which
+  can be well before a result is confirmed (e.g. pending an oracle/UMA
+  resolution). So a closed Polymarket market's final price only counts
+  as a resolution when it's clearly converged (≥0.98 or ≤0.02) — a
+  closed-but-still-ambiguous price (say, 0.6) is left as `CLOSED`
+  (betting stopped, no outcome guessed) rather than resolved off a coin
+  flip on which side of 0.5 it landed on.
+- **Kalshi** only resolves when its own `result` field says `yes`/`no`
+  on a `settled` market, which was already an explicit signal rather
+  than a guess.
+
+Fetch coverage is deliberately broader than "grab whatever page comes
+back first": `fetch_polymarket_markets()` paginates (ordered by volume,
+highest first) instead of pulling one arbitrarily-ordered page of 100,
+and `fetch_kalshi_markets()` scans `open` **and** `closed` **and**
+`settled` status, not just `open` — a market we're already tracking
+stops appearing in an open-only listing the instant it closes, so an
+open-only scan could create a market but could never observe it closing
+or settling again.
+
+YES-side detection is strict on purpose: a market is only treated as a
+binary market if its outcome labels are literally `{"yes", "no"}`. Two
+outcomes alone isn't enough — a two-team matchup or a threshold market
+also has exactly two outcomes, and guessing "position 0 is YES" for
+those would mislabel them; such markets are skipped rather than
+guessed at.
 
 Both providers' fetch/parse code is split on purpose:
 `fetch_polymarket_markets()` / `fetch_kalshi_markets()` do the network
@@ -193,6 +228,24 @@ estimators apply:
    thin liquidity lets a single large bettor (or trade) move the price
    further than the "true" consensus probability would justify.
 
+   "Current price" here is **never** the ingested market's `yes_pool`/
+   `no_pool`-implied price — that pool is seeded once at ingest and, with
+   no local bets on an obscure real-world market, just sits frozen at
+   whatever the real price happened to be on ingest day. Comparing fresh
+   history against a stale, frozen number would flag "mispricing" that's
+   really just time passing. Instead, for any non-local market the
+   engine compares against the *latest* `ExternalPricePoint` — the real
+   exchange's own most recent quote (see `ev_engine.current_price()`).
+
+   Confidence is scaled the same way: pool depth is a real signal for a
+   local market (real users staked real money), but for an ingested
+   market it's just the synthetic seed value, so it would otherwise
+   saturate confidence at 1.0 for every ingested market regardless of
+   how much real price history backs the estimate. For a non-local
+   market, confidence comes from sample size alone (how many real price
+   points we've actually collected); pool depth only factors in for
+   local, bet-driven markets.
+
 2. **ExternalOddsEstimator** (optional — needs a free API key from
    [the-odds-api.com](https://the-odds-api.com/), set as `ODDS_API_KEY`
    in `.env`) pulls live sportsbook odds for markets tagged with an
@@ -219,7 +272,18 @@ python -m app.backtest --snapshot-hours 12
 
 For every resolved, ingested market with enough recorded price history:
 
-1. Snapshot time = `resolved_at` minus 24h (configurable).
+1. Snapshot time = `close_time` minus 24h (configurable) — **deliberately
+   not** `resolved_at`. `close_time` is the real exchange's own reported
+   close/settlement timestamp, captured at ingest; `resolved_at` only
+   records when *our own scheduler* happened to poll and notice the
+   resolution, which can be much later (e.g. the first time we ever see
+   a market, it's already sitting in the exchange's closed-markets
+   listing, weeks after it actually closed). Anchoring on `resolved_at`
+   would let an already-resolved, already-converged price point leak
+   into what's supposed to be a pre-resolution snapshot — look-ahead
+   bias hiding behind processing delay instead of an obvious bug.
+   `tests/test_backtest.py::test_backtest_anchors_on_close_time_not_ingestion_time`
+   is a regression test for exactly this.
 2. Truncate that market's `ExternalPricePoint` history to points at or
    before the snapshot — **this is the look-ahead-bias guard**: the
    engine only ever sees data a real bettor would've had at that moment,
