@@ -1,0 +1,70 @@
+diff --git a/README.md b/README.md
+index 239b42c..c8fd2e6 100644
+--- a/README.md
++++ b/README.md
+@@ -377,11 +377,49 @@ Because the backtest needs *resolved* ingested markets with history from
+ *well before* their resolution, it has nothing to grade until the
+ scheduler has been running against real markets for a while. To speed
+ that up, `ingest.backfill_price_history(db, market)` pulls a market's
+-*entire* price history in one call (Polymarket's CLOB history, or
+-Kalshi's candlesticks) instead of waiting to accumulate it 15 minutes at
+-a time — useful to run once, right after a market first gets ingested
++*entire* price history in one call (Polymarket's Data API price history,
++or Kalshi's candlesticks) instead of waiting to accumulate it 15 minutes
++at a time — useful to run once, right after a market first gets ingested
+ and resolves.
+ 
++### Results
++
++Ran against 99 resolved Polymarket/Kalshi markets with enough real
++pre-snapshot price history (24h-before-close snapshot, no look-ahead):
++
++| | Engine (`HistoricalDriftEstimator`) | Raw market price |
++|---|---|---|
++| Brier score (lower is better) | **0.1283** | **0.0573** |
++
++**The engine did not beat the market.** It flagged 98 of those 99
++markets as positive-EV bets, and a simulated $1 stake on each lost money
++overall: **-35.8% average return** (-$35.11 total across 98 bets).
++
++That's reported straight, per this project's own stated philosophy of
++grading the engine honestly rather than only publishing the backtest
++that flatters it. It's also not a mystery once you look at what
++`time_weighted_average()` actually computes: it's a flat, whole-history
++weighted average, and the backtest's "current price" is literally the
++*last point in that same series*. `HistoricalDriftEstimator` is built on
++a mean-reversion assumption — that a price far from its historical
++average is noise that'll likely correct back — which is a reasonable
++heuristic for a thin, directionless order book. But most of the 99
++backtested markets (many of them in-play soccer "exact score" props)
++have price histories that move in one direction for a structural reason:
++as a game or event plays out, uncertainty resolves and the price
++converges toward the true outcome. For those markets the "drift" the
++estimator is reacting to isn't noise, it's new information arriving —
++so the average lags the truth, the engine reads that lag as a buying
++opportunity on the *stale* side, and the market (which had already
++priced in the new information) was right. That's a real, explainable
++limitation of a pure backward-looking average, not a bug in the backtest
++or the EV math — see "What I'd build next" for the fix this points to.
++
++**Known limitation, stated again here:** this table only covers the
++offline `HistoricalDriftEstimator`. `ExternalOddsEstimator` isn't
++backtested because The Odds API's historical-odds endpoint isn't on its
++free tier.
++
+ ## Deploying (Vercel + Railway)
+ 
+ This is a split deployment: Vercel is great for the React frontend but
+@@ -409,5 +447,12 @@ showing real Polymarket/Kalshi markets within 15 minutes of first boot.
+ - A paid Odds API plan (or another historical-odds source) so
+   `ExternalOddsEstimator` can be backtested too, not just the offline
+   drift estimator.
++- A recency-weighted (or explicit trend/momentum) version of
++  `HistoricalDriftEstimator` — the backtest (see Results) showed the
++  current flat time-weighted average gets fooled by markets whose price
++  is trending toward the true outcome instead of drifting as noise;
++  weighting recent points more heavily, or detecting a consistent
++  one-directional trend and *not* betting against it, is the direct fix
++  the backtest data points to.
+ - Alembic migrations instead of `create_all` — fine for a from-scratch
+   demo, not how you'd evolve a schema with real user data in it.
