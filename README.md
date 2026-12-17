@@ -56,7 +56,7 @@ backend/
     backtest.py                CLI: grades the engine against resolved markets
     seed.py                    demo users + local markets + simulated betting history
   tests/                      pytest suite (auth, betting math, EV engine, ingest
-                               parsing, backtest math — 61 tests, no live network)
+                               parsing, backtest math — 65 tests, no live network)
 frontend/
   src/
     pages/                     Markets, MarketDetail, Recommendations, Portfolio, auth
@@ -109,7 +109,7 @@ source .venv/bin/activate
 pytest
 ```
 
-61 tests covering auth, market/bet creation, insufficient-balance
+65 tests covering auth, market/bet creation, insufficient-balance
 rejection, pari-mutuel payout math, the EV engine's estimator logic
 (including a synthetic "whipsawed price" scenario, ingested-market
 history, and that confidence/price comparisons use the real exchange's
@@ -232,6 +232,40 @@ Gamma API returns zero matches for an already-closed market's
 to open-only); and Kalshi's `/candlesticks` endpoint flatly rejects a
 request with no `start_ts`/`end_ts` ("Query argument start_ts is
 required, but not found") — both calls now pass those explicitly.
+
+With those two fixed, backfilling 170 real resolved markets turned up a
+third, bigger one: Polymarket's old CLOB `/prices-history` endpoint
+(what `fetch_polymarket_price_history()` was built against) is fully
+retired — every single call returned HTTP 410 with
+`{"error": "CLOB price history has been retired", "migration":
+"https://data-api.polymarket.com/v2/prices-history", ...}`. Polymarket
+replaced it with a new Data API endpoint with a different base URL,
+different param names (`token_id` instead of `market`; `interval`
+unchanged), cursor-based pagination (`pagination.has_more` /
+`pagination.next_cursor`), and a different response shape
+(`{"data": [{"timestamp", "price", "resolution_seconds"}], ...}`
+instead of `{"history": [{"t", "p"}]}`). `fetch_polymarket_price_history()`
+was rewritten against the new endpoint (confirmed from Polymarket's own
+current docs, not guessed) with full cursor pagination.
+
+With real price history finally flowing in (2,531 points backfilled
+across 170 resolved markets on a live run), the backtest *still* found
+nothing eligible — tracked down to a fourth bug, and a genuinely subtle
+one: every ingested market's `close_time` was `None` in the database.
+Polymarket's `closedTime` field came back from a live call as
+`"2026-04-21 21:06:26+00"` — a space instead of `T`, and a UTC offset
+with no minutes (`+00` rather than `+00:00`). `datetime.fromisoformat()`
+only started accepting a format that loose in Python 3.11; on Python 3.9
+(confirmed to be what a real deploy of this app actually runs) it raises
+`ValueError`, which `_parse_timestamp()` was built to catch and return
+`None` from — exactly the intended "don't crash the ingest run on a
+field we can't parse" behavior, just triggering on every market instead
+of none. This is the same family of bug as the earlier `X | None` /
+Python 3.9 issue: invisible in this project's own dev environment (a
+newer Python), only surfacing on the Python version actually used to
+run it. `_parse_timestamp()` now normalizes a trailing bare `+HH`/`-HH`
+offset to `+HH:00` before parsing, which works on every supported Python
+version rather than just whichever one happens to be testing it.
 
 Every parse function is still defensive (skips rather than crashes on
 anything unexpected) and each per-market failure is caught individually

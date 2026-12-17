@@ -5,7 +5,9 @@ Both exchanges expose this data with no API key / auth / wallet required:
 
   * Polymarket — market listings from the Gamma API
     (https://gamma-api.polymarket.com/markets), price history from the
-    CLOB API's /prices-history, keyed by outcome token id.
+    Data API's /v2/prices-history (the old CLOB /prices-history endpoint
+    is retired — see POLYMARKET_PRICES_HISTORY_URL), keyed by outcome
+    token id.
   * Kalshi — market listings from /trade-api/v2/markets (cursor-paginated),
     price history from /candlesticks (or /historical/.../candlesticks for
     markets that settled before Kalshi's historical cutover).
@@ -73,6 +75,7 @@ user's machine could) and fixed here:
 
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -85,7 +88,12 @@ from app.services.market_service import resolve_market, slugify
 logger = logging.getLogger("ingest")
 
 POLYMARKET_GAMMA_URL = "https://gamma-api.polymarket.com/markets"
-POLYMARKET_CLOB_PRICES_URL = "https://clob.polymarket.com/prices-history"
+# The old CLOB /prices-history endpoint is retired (confirmed live: it now
+# 404s/410s with {"error": "CLOB price history has been retired", ...})
+# in favor of this Data API endpoint — different base URL, different
+# param names (token_id instead of market), and a cursor-paginated
+# {"data": [...], "pagination": {...}} response instead of {"history": [...]}.
+POLYMARKET_PRICES_HISTORY_URL = "https://data-api.polymarket.com/v2/prices-history"
 KALSHI_BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
 
 HTTP_TIMEOUT = 15.0
@@ -104,12 +112,27 @@ def _maybe_json(value):
     return value
 
 
+_SHORT_UTC_OFFSET_RE = re.compile(r"([+-]\d{2})$")
+
+
 def _parse_timestamp(value) -> Optional[datetime]:
     """Best-effort parse of a timestamp field from either exchange into a
     naive UTC datetime. Returns None rather than raising on anything
     missing or unparseable — a market just won't have a usable close_time
     (and so won't be eligible for the backtest) rather than crashing the
     ingest run.
+
+    A live call turned up a real-world gotcha here: Polymarket's
+    `closedTime` field came back as "2026-04-21 21:06:26+00" — a 2-digit
+    UTC offset with no minutes. `datetime.fromisoformat()` only started
+    accepting that loose a format in Python 3.11; on 3.9 (confirmed to be
+    what's actually running on a real deploy of this app) it raises
+    ValueError and this silently returned None, so every ingested
+    market's close_time stayed null and nothing was ever eligible for the
+    backtest — a second Python-version-dependent bug in the same family
+    as the `X | None` one. Normalize a trailing bare `+HH`/`-HH` offset to
+    `+HH:00` before parsing so this works on every supported Python
+    version, not just whichever one happens to be testing it.
     """
     if value is None:
         return None
@@ -119,9 +142,10 @@ def _parse_timestamp(value) -> Optional[datetime]:
         except (ValueError, OverflowError, OSError):
             return None
     if isinstance(value, str):
+        normalized = _SHORT_UTC_OFFSET_RE.sub(r"\1:00", value.replace("Z", "+00:00"))
         try:
             return (
-                datetime.fromisoformat(value.replace("Z", "+00:00"))
+                datetime.fromisoformat(normalized)
                 .astimezone(timezone.utc)
                 .replace(tzinfo=None)
             )
@@ -250,27 +274,40 @@ def fetch_polymarket_markets(limit: int = 100, closed: bool = False,
     return parsed
 
 
-def fetch_polymarket_price_history(token_id: str) -> list[tuple[datetime, float]]:
-    """(timestamp, yes_prob) pairs for one outcome token, oldest first."""
-    try:
-        resp = httpx.get(
-            POLYMARKET_CLOB_PRICES_URL,
-            params={"market": token_id, "interval": "max"},
-            timeout=HTTP_TIMEOUT,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("Polymarket price history fetch failed for %s: %s", token_id, exc)
-        return []
+def fetch_polymarket_price_history(token_id: str, max_pages: int = 20) -> list[tuple[datetime, float]]:
+    """(timestamp, yes_prob) pairs for one outcome token, oldest first.
 
-    out = []
-    for point in data.get("history", []):
+    Uses the Data API's cursor pagination (`pagination.has_more` /
+    `pagination.next_cursor`) to pull the full `interval=max` history
+    rather than just the first page.
+    """
+    out: list[tuple[datetime, float]] = []
+    cursor = None
+    for _ in range(max_pages):
+        params = {"token_id": token_id, "interval": "max"}
+        if cursor:
+            params["cursor"] = cursor
         try:
-            ts = datetime.fromtimestamp(int(point["t"]), tz=timezone.utc).replace(tzinfo=None)
-            out.append((ts, max(0.0, min(1.0, float(point["p"])))))
-        except (KeyError, TypeError, ValueError):
-            continue
+            resp = httpx.get(POLYMARKET_PRICES_HISTORY_URL, params=params, timeout=HTTP_TIMEOUT)
+            resp.raise_for_status()
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Polymarket price history fetch failed for %s: %s", token_id, exc)
+            break
+
+        for point in data.get("data", []):
+            try:
+                ts = datetime.fromtimestamp(
+                    int(point["timestamp"]), tz=timezone.utc
+                ).replace(tzinfo=None)
+                out.append((ts, max(0.0, min(1.0, float(point["price"])))))
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        pagination = data.get("pagination") or {}
+        cursor = pagination.get("next_cursor")
+        if not pagination.get("has_more") or not cursor:
+            break
     return out
 
 

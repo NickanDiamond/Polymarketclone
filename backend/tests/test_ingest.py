@@ -131,6 +131,22 @@ def test_parse_polymarket_market_closed_ambiguous_price_leaves_unresolved():
     assert parsed["resolved_outcome"] is None
 
 
+def test_parse_timestamp_handles_short_utc_offset_from_live_polymarket():
+    # A live call showed Polymarket's closedTime field actually comes back
+    # as e.g. "2026-04-21 21:06:26+00" — a space separator and a 2-digit
+    # UTC offset with no minutes. datetime.fromisoformat() only accepts
+    # that loose a format starting in Python 3.11; on 3.9 (confirmed to be
+    # what a real deploy of this app runs) it raised ValueError and this
+    # silently returned None for every market, so close_time was null for
+    # every ingested market and the backtest never had anything eligible.
+    parsed = ingest._parse_timestamp("2026-04-21 21:06:26+00")
+    assert parsed == datetime(2026, 4, 21, 21, 6, 26)
+
+
+def test_parse_timestamp_still_handles_z_suffix():
+    assert ingest._parse_timestamp("2026-04-21T19:00:00Z") == datetime(2026, 4, 21, 19, 0, 0)
+
+
 def test_parse_polymarket_market_prefers_closed_time_over_end_date():
     raw = {
         "conditionId": "0xabc",
@@ -348,6 +364,53 @@ def test_fetch_polymarket_markets_stops_at_max_pages(monkeypatch):
 
     assert len(markets) == 3
     assert calls == [0, 1, 2]
+
+
+def test_fetch_polymarket_price_history_parses_data_api_shape(monkeypatch):
+    # The old CLOB endpoint's {"history": [{"t": ..., "p": ...}]} shape is
+    # retired — confirmed live, it now 410s. This is the real Data API
+    # shape that replaced it.
+    def fake_get(url, params=None, timeout=None):
+        assert url == ingest.POLYMARKET_PRICES_HISTORY_URL
+        assert params["token_id"] == "tok-1"
+        assert params["interval"] == "max"
+        return _FakeResponse({
+            "data": [
+                {"timestamp": 1000, "price": 0.4, "resolution_seconds": 3600},
+                {"timestamp": 2000, "price": 0.5, "resolution_seconds": 3600},
+            ],
+            "pagination": {"has_more": False, "next_cursor": None},
+        })
+
+    monkeypatch.setattr(ingest.httpx, "get", fake_get)
+    history = ingest.fetch_polymarket_price_history("tok-1")
+
+    assert len(history) == 2
+    assert history[0][0] == datetime.fromtimestamp(1000, tz=timezone.utc).replace(tzinfo=None)
+    assert abs(history[0][1] - 0.4) < 1e-9
+    assert abs(history[1][1] - 0.5) < 1e-9
+
+
+def test_fetch_polymarket_price_history_follows_cursor_pagination(monkeypatch):
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(params.get("cursor"))
+        if params.get("cursor") is None:
+            return _FakeResponse({
+                "data": [{"timestamp": 1000, "price": 0.4, "resolution_seconds": 3600}],
+                "pagination": {"has_more": True, "next_cursor": "page2"},
+            })
+        return _FakeResponse({
+            "data": [{"timestamp": 2000, "price": 0.6, "resolution_seconds": 3600}],
+            "pagination": {"has_more": False, "next_cursor": None},
+        })
+
+    monkeypatch.setattr(ingest.httpx, "get", fake_get)
+    history = ingest.fetch_polymarket_price_history("tok-1")
+
+    assert calls == [None, "page2"]
+    assert len(history) == 2
 
 
 def test_fetch_kalshi_markets_scans_open_closed_and_settled(monkeypatch):

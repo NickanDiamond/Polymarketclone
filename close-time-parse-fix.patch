@@ -1,0 +1,127 @@
+diff --git a/README.md b/README.md
+index 5bf9e4f..239b42c 100644
+--- a/README.md
++++ b/README.md
+@@ -56,7 +56,7 @@ backend/
+     backtest.py                CLI: grades the engine against resolved markets
+     seed.py                    demo users + local markets + simulated betting history
+   tests/                      pytest suite (auth, betting math, EV engine, ingest
+-                               parsing, backtest math — 63 tests, no live network)
++                               parsing, backtest math — 65 tests, no live network)
+ frontend/
+   src/
+     pages/                     Markets, MarketDetail, Recommendations, Portfolio, auth
+@@ -109,7 +109,7 @@ source .venv/bin/activate
+ pytest
+ ```
+ 
+-63 tests covering auth, market/bet creation, insufficient-balance
++65 tests covering auth, market/bet creation, insufficient-balance
+ rejection, pari-mutuel payout math, the EV engine's estimator logic
+ (including a synthetic "whipsawed price" scenario, ingested-market
+ history, and that confidence/price comparisons use the real exchange's
+@@ -248,6 +248,25 @@ instead of `{"history": [{"t", "p"}]}`). `fetch_polymarket_price_history()`
+ was rewritten against the new endpoint (confirmed from Polymarket's own
+ current docs, not guessed) with full cursor pagination.
+ 
++With real price history finally flowing in (2,531 points backfilled
++across 170 resolved markets on a live run), the backtest *still* found
++nothing eligible — tracked down to a fourth bug, and a genuinely subtle
++one: every ingested market's `close_time` was `None` in the database.
++Polymarket's `closedTime` field came back from a live call as
++`"2026-04-21 21:06:26+00"` — a space instead of `T`, and a UTC offset
++with no minutes (`+00` rather than `+00:00`). `datetime.fromisoformat()`
++only started accepting a format that loose in Python 3.11; on Python 3.9
++(confirmed to be what a real deploy of this app actually runs) it raises
++`ValueError`, which `_parse_timestamp()` was built to catch and return
++`None` from — exactly the intended "don't crash the ingest run on a
++field we can't parse" behavior, just triggering on every market instead
++of none. This is the same family of bug as the earlier `X | None` /
++Python 3.9 issue: invisible in this project's own dev environment (a
++newer Python), only surfacing on the Python version actually used to
++run it. `_parse_timestamp()` now normalizes a trailing bare `+HH`/`-HH`
++offset to `+HH:00` before parsing, which works on every supported Python
++version rather than just whichever one happens to be testing it.
++
+ Every parse function is still defensive (skips rather than crashes on
+ anything unexpected) and each per-market failure is caught individually
+ so one bad record never kills the whole batch. If a provider changes a
+diff --git a/backend/app/services/ingest.py b/backend/app/services/ingest.py
+index 9a4cd36..77eb70c 100644
+--- a/backend/app/services/ingest.py
++++ b/backend/app/services/ingest.py
+@@ -75,6 +75,7 @@ user's machine could) and fixed here:
+ 
+ import json
+ import logging
++import re
+ from datetime import datetime, timezone
+ from typing import Optional
+ 
+@@ -111,12 +112,27 @@ def _maybe_json(value):
+     return value
+ 
+ 
++_SHORT_UTC_OFFSET_RE = re.compile(r"([+-]\d{2})$")
++
++
+ def _parse_timestamp(value) -> Optional[datetime]:
+     """Best-effort parse of a timestamp field from either exchange into a
+     naive UTC datetime. Returns None rather than raising on anything
+     missing or unparseable — a market just won't have a usable close_time
+     (and so won't be eligible for the backtest) rather than crashing the
+     ingest run.
++
++    A live call turned up a real-world gotcha here: Polymarket's
++    `closedTime` field came back as "2026-04-21 21:06:26+00" — a 2-digit
++    UTC offset with no minutes. `datetime.fromisoformat()` only started
++    accepting that loose a format in Python 3.11; on 3.9 (confirmed to be
++    what's actually running on a real deploy of this app) it raises
++    ValueError and this silently returned None, so every ingested
++    market's close_time stayed null and nothing was ever eligible for the
++    backtest — a second Python-version-dependent bug in the same family
++    as the `X | None` one. Normalize a trailing bare `+HH`/`-HH` offset to
++    `+HH:00` before parsing so this works on every supported Python
++    version, not just whichever one happens to be testing it.
+     """
+     if value is None:
+         return None
+@@ -126,9 +142,10 @@ def _parse_timestamp(value) -> Optional[datetime]:
+         except (ValueError, OverflowError, OSError):
+             return None
+     if isinstance(value, str):
++        normalized = _SHORT_UTC_OFFSET_RE.sub(r"\1:00", value.replace("Z", "+00:00"))
+         try:
+             return (
+-                datetime.fromisoformat(value.replace("Z", "+00:00"))
++                datetime.fromisoformat(normalized)
+                 .astimezone(timezone.utc)
+                 .replace(tzinfo=None)
+             )
+diff --git a/backend/tests/test_ingest.py b/backend/tests/test_ingest.py
+index d68101d..e66d4e6 100644
+--- a/backend/tests/test_ingest.py
++++ b/backend/tests/test_ingest.py
+@@ -131,6 +131,22 @@ def test_parse_polymarket_market_closed_ambiguous_price_leaves_unresolved():
+     assert parsed["resolved_outcome"] is None
+ 
+ 
++def test_parse_timestamp_handles_short_utc_offset_from_live_polymarket():
++    # A live call showed Polymarket's closedTime field actually comes back
++    # as e.g. "2026-04-21 21:06:26+00" — a space separator and a 2-digit
++    # UTC offset with no minutes. datetime.fromisoformat() only accepts
++    # that loose a format starting in Python 3.11; on 3.9 (confirmed to be
++    # what a real deploy of this app runs) it raised ValueError and this
++    # silently returned None for every market, so close_time was null for
++    # every ingested market and the backtest never had anything eligible.
++    parsed = ingest._parse_timestamp("2026-04-21 21:06:26+00")
++    assert parsed == datetime(2026, 4, 21, 21, 6, 26)
++
++
++def test_parse_timestamp_still_handles_z_suffix():
++    assert ingest._parse_timestamp("2026-04-21T19:00:00Z") == datetime(2026, 4, 21, 19, 0, 0)
++
++
+ def test_parse_polymarket_market_prefers_closed_time_over_end_date():
+     raw = {
+         "conditionId": "0xabc",
