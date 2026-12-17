@@ -10,9 +10,9 @@ logic with monkeypatched httpx.get, since that's plain control flow we
 can verify without the network.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 
-from app.models import Outcome
+from app.models import Market, MarketStatus, Outcome
 from app.services import ingest
 from app.services.ingest import parse_kalshi_market, parse_polymarket_market
 
@@ -399,3 +399,92 @@ def test_upsert_market_refreshes_close_time_on_update(db_session):
     second = dict(first, close_time="2026-07-01T00:00:00Z")
     market = ingest._upsert_market(db_session, "polymarket", second)
     assert market.close_time == datetime(2026, 7, 1, 0, 0, 0)
+
+
+# ---------------------------------------------------------------------
+# Price-history backfill (live call found both of these broken: Kalshi's
+# candlesticks endpoint 400s without start_ts/end_ts, and Gamma returns
+# zero matches for a resolved market's condition_ids without closed=true)
+# ---------------------------------------------------------------------
+
+
+def test_fetch_kalshi_price_history_sends_required_start_end_ts(monkeypatch):
+    seen_params = {}
+
+    def fake_get(url, params=None, timeout=None):
+        seen_params.update(params)
+        return _FakeResponse({"candlesticks": []})
+
+    monkeypatch.setattr(ingest.httpx, "get", fake_get)
+    ingest.fetch_kalshi_price_history("SERIES", "SERIES-TICKER")
+
+    # No window given — must still send a start_ts/end_ts pair rather than
+    # omitting them (a live call showed the endpoint 400s otherwise).
+    assert "start_ts" in seen_params
+    assert "end_ts" in seen_params
+    assert seen_params["start_ts"] < seen_params["end_ts"]
+
+
+def test_fetch_kalshi_price_history_uses_given_window(monkeypatch):
+    seen_params = {}
+
+    def fake_get(url, params=None, timeout=None):
+        seen_params.update(params)
+        return _FakeResponse({"candlesticks": []})
+
+    monkeypatch.setattr(ingest.httpx, "get", fake_get)
+    ingest.fetch_kalshi_price_history("SERIES", "SERIES-TICKER", start_ts=1000, end_ts=2000)
+
+    assert seen_params["start_ts"] == 1000
+    assert seen_params["end_ts"] == 2000
+
+
+def test_backfill_price_history_polymarket_requests_closed_true(monkeypatch, db_session):
+    market = Market(
+        slug="pm-backfill", title="T", source="polymarket",
+        external_ref="0xabc", close_time=datetime(2026, 6, 1),
+        status=MarketStatus.RESOLVED,
+    )
+    db_session.add(market)
+    db_session.commit()
+
+    seen_params = {}
+
+    def fake_get(url, params=None, timeout=None):
+        if url == ingest.POLYMARKET_GAMMA_URL:
+            seen_params.update(params)
+            return _FakeResponse([])  # empty is fine — we only care what was asked for
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr(ingest.httpx, "get", fake_get)
+    added = ingest.backfill_price_history(db_session, market)
+
+    assert added == 0  # no matches returned, nothing to add
+    assert seen_params.get("condition_ids") == "0xabc"
+    # A live call showed Gamma returns zero matches for an already-closed
+    # market's condition_ids unless closed=true is requested explicitly.
+    assert seen_params.get("closed") == "true"
+
+
+def test_backfill_price_history_kalshi_uses_close_time_window(monkeypatch, db_session):
+    close_time = datetime(2026, 6, 15, 12, 0, 0)
+    market = Market(
+        slug="kalshi-backfill", title="T", source="kalshi",
+        external_ref="SERIES-TICKER-X", close_time=close_time,
+        status=MarketStatus.RESOLVED,
+    )
+    db_session.add(market)
+    db_session.commit()
+
+    seen_params = {}
+
+    def fake_get(url, params=None, timeout=None):
+        seen_params.update(params)
+        return _FakeResponse({"candlesticks": []})
+
+    monkeypatch.setattr(ingest.httpx, "get", fake_get)
+    ingest.backfill_price_history(db_session, market)
+
+    expected_end = int(close_time.replace(tzinfo=timezone.utc).timestamp())
+    assert seen_params.get("end_ts") == expected_end
+    assert seen_params.get("start_ts") == expected_end - 60 * 86400

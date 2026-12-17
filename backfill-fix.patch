@@ -1,0 +1,231 @@
+diff --git a/README.md b/README.md
+index 7133a48..c8d8542 100644
+--- a/README.md
++++ b/README.md
+@@ -56,7 +56,7 @@ backend/
+     backtest.py                CLI: grades the engine against resolved markets
+     seed.py                    demo users + local markets + simulated betting history
+   tests/                      pytest suite (auth, betting math, EV engine, ingest
+-                               parsing, backtest math — 57 tests, no live network)
++                               parsing, backtest math — 61 tests, no live network)
+ frontend/
+   src/
+     pages/                     Markets, MarketDetail, Recommendations, Portfolio, auth
+@@ -109,7 +109,7 @@ source .venv/bin/activate
+ pytest
+ ```
+ 
+-57 tests covering auth, market/bet creation, insufficient-balance
++61 tests covering auth, market/bet creation, insufficient-balance
+ rejection, pari-mutuel payout math, the EV engine's estimator logic
+ (including a synthetic "whipsawed price" scenario, ingested-market
+ history, and that confidence/price comparisons use the real exchange's
+@@ -220,8 +220,18 @@ seen firsthand. It's since been run against both exchanges' real APIs:
+   markets (several legs bundled under one ticker) rather than plain
+   binaries, which `parse_kalshi_market()` now detects and skips instead
+   of mangling into a garbage merged title. `parse_kalshi_market()` and
+-  its tests were updated to match; a follow-up live run is needed to
+-  confirm real Kalshi markets now ingest end-to-end.
++  its tests were updated to match, and a follow-up live ingest confirmed
++  it: 35 real Kalshi markets ingested with zero errors (up from 0).
++
++A separate live run of the backtest's own price-history backfill
++(`backfill_price_history`, used to pull a resolved market's *full*
++history rather than just whatever's been polled since this app started
++running) turned up two more real mismatches, now fixed: Polymarket's
++Gamma API returns zero matches for an already-closed market's
++`condition_ids` unless `closed=true` is passed explicitly (it defaults
++to open-only); and Kalshi's `/candlesticks` endpoint flatly rejects a
++request with no `start_ts`/`end_ts` ("Query argument start_ts is
++required, but not found") — both calls now pass those explicitly.
+ 
+ Every parse function is still defensive (skips rather than crashes on
+ anything unexpected) and each per-market failure is caught individually
+diff --git a/backend/app/services/ingest.py b/backend/app/services/ingest.py
+index cc8df91..49b7a9a 100644
+--- a/backend/app/services/ingest.py
++++ b/backend/app/services/ingest.py
+@@ -422,18 +422,38 @@ def fetch_kalshi_markets(
+     return parsed
+ 
+ 
+-def fetch_kalshi_price_history(series_ticker: str, ticker: str) -> list[tuple[datetime, float]]:
++def fetch_kalshi_price_history(
++    series_ticker: str, ticker: str,
++    start_ts: Optional[int] = None, end_ts: Optional[int] = None,
++) -> list[tuple[datetime, float]]:
+     """(timestamp, yes_prob) candlestick closes, oldest first. Tries the
+     live candlesticks endpoint first, then the historical one Kalshi uses
+     for markets that settled before its historical-data cutover.
++
++    A live call showed this endpoint flatly rejects a request with no
++    `start_ts` ("Query argument start_ts is required, but not found") —
++    it's not optional the way the old code assumed. Defaults to the 60
++    days up to `end_ts` (or now) when the caller doesn't supply a window;
++    with `period_interval=60` (hourly) that's comfortably under the
++    endpoint's per-request candle cap while still covering far more than
++    the backtest's snapshot lookback needs.
+     """
++    if end_ts is None:
++        end_ts = int(datetime.now(timezone.utc).timestamp())
++    if start_ts is None:
++        start_ts = end_ts - 60 * 86400
++
+     urls = [
+         f"{KALSHI_BASE_URL}/series/{series_ticker}/markets/{ticker}/candlesticks",
+         f"{KALSHI_BASE_URL}/historical/markets/{ticker}/candlesticks",
+     ]
+     for url in urls:
+         try:
+-            resp = httpx.get(url, params={"period_interval": 60}, timeout=HTTP_TIMEOUT)
++            resp = httpx.get(
++                url,
++                params={"period_interval": 60, "start_ts": start_ts, "end_ts": end_ts},
++                timeout=HTTP_TIMEOUT,
++            )
+             resp.raise_for_status()
+             data = resp.json()
+         except (httpx.HTTPError, ValueError):
+@@ -577,10 +597,16 @@ def backfill_price_history(db: Session, market: Market) -> int:
+     if market.source == "polymarket":
+         # We don't persist the CLOB token id on Market (only external_ref,
+         # the condition id) — re-fetch it from Gamma by condition id.
++        #
++        # A live call showed querying by condition_ids with no `closed`
++        # filter returns zero matches for an already-resolved market —
++        # Gamma's default here only surfaces still-open markets. Every
++        # market this function is called for is RESOLVED (so definitely
++        # closed on the exchange), so ask for closed=true explicitly.
+         try:
+             resp = httpx.get(
+                 POLYMARKET_GAMMA_URL,
+-                params={"condition_ids": market.external_ref},
++                params={"condition_ids": market.external_ref, "closed": "true"},
+                 timeout=HTTP_TIMEOUT,
+             )
+             resp.raise_for_status()
+@@ -598,7 +624,14 @@ def backfill_price_history(db: Session, market: Market) -> int:
+         # conventional prefix (text before the last "-" segment) as a
+         # best-effort fallback if we don't have it on hand.
+         series_ticker = market.external_ref.rsplit("-", 1)[0]
+-        history = fetch_kalshi_price_history(series_ticker, market.external_ref)
++        end_ts = (
++            int(market.close_time.replace(tzinfo=timezone.utc).timestamp())
++            if market.close_time else None
++        )
++        start_ts = end_ts - 60 * 86400 if end_ts is not None else None
++        history = fetch_kalshi_price_history(
++            series_ticker, market.external_ref, start_ts=start_ts, end_ts=end_ts,
++        )
+     else:
+         return 0
+ 
+diff --git a/backend/tests/test_ingest.py b/backend/tests/test_ingest.py
+index e2fb6c4..d74b85d 100644
+--- a/backend/tests/test_ingest.py
++++ b/backend/tests/test_ingest.py
+@@ -10,9 +10,9 @@ logic with monkeypatched httpx.get, since that's plain control flow we
+ can verify without the network.
+ """
+ 
+-from datetime import datetime
++from datetime import datetime, timezone
+ 
+-from app.models import Outcome
++from app.models import Market, MarketStatus, Outcome
+ from app.services import ingest
+ from app.services.ingest import parse_kalshi_market, parse_polymarket_market
+ 
+@@ -399,3 +399,92 @@ def test_upsert_market_refreshes_close_time_on_update(db_session):
+     second = dict(first, close_time="2026-07-01T00:00:00Z")
+     market = ingest._upsert_market(db_session, "polymarket", second)
+     assert market.close_time == datetime(2026, 7, 1, 0, 0, 0)
++
++
++# ---------------------------------------------------------------------
++# Price-history backfill (live call found both of these broken: Kalshi's
++# candlesticks endpoint 400s without start_ts/end_ts, and Gamma returns
++# zero matches for a resolved market's condition_ids without closed=true)
++# ---------------------------------------------------------------------
++
++
++def test_fetch_kalshi_price_history_sends_required_start_end_ts(monkeypatch):
++    seen_params = {}
++
++    def fake_get(url, params=None, timeout=None):
++        seen_params.update(params)
++        return _FakeResponse({"candlesticks": []})
++
++    monkeypatch.setattr(ingest.httpx, "get", fake_get)
++    ingest.fetch_kalshi_price_history("SERIES", "SERIES-TICKER")
++
++    # No window given — must still send a start_ts/end_ts pair rather than
++    # omitting them (a live call showed the endpoint 400s otherwise).
++    assert "start_ts" in seen_params
++    assert "end_ts" in seen_params
++    assert seen_params["start_ts"] < seen_params["end_ts"]
++
++
++def test_fetch_kalshi_price_history_uses_given_window(monkeypatch):
++    seen_params = {}
++
++    def fake_get(url, params=None, timeout=None):
++        seen_params.update(params)
++        return _FakeResponse({"candlesticks": []})
++
++    monkeypatch.setattr(ingest.httpx, "get", fake_get)
++    ingest.fetch_kalshi_price_history("SERIES", "SERIES-TICKER", start_ts=1000, end_ts=2000)
++
++    assert seen_params["start_ts"] == 1000
++    assert seen_params["end_ts"] == 2000
++
++
++def test_backfill_price_history_polymarket_requests_closed_true(monkeypatch, db_session):
++    market = Market(
++        slug="pm-backfill", title="T", source="polymarket",
++        external_ref="0xabc", close_time=datetime(2026, 6, 1),
++        status=MarketStatus.RESOLVED,
++    )
++    db_session.add(market)
++    db_session.commit()
++
++    seen_params = {}
++
++    def fake_get(url, params=None, timeout=None):
++        if url == ingest.POLYMARKET_GAMMA_URL:
++            seen_params.update(params)
++            return _FakeResponse([])  # empty is fine — we only care what was asked for
++        raise AssertionError(f"unexpected URL {url}")
++
++    monkeypatch.setattr(ingest.httpx, "get", fake_get)
++    added = ingest.backfill_price_history(db_session, market)
++
++    assert added == 0  # no matches returned, nothing to add
++    assert seen_params.get("condition_ids") == "0xabc"
++    # A live call showed Gamma returns zero matches for an already-closed
++    # market's condition_ids unless closed=true is requested explicitly.
++    assert seen_params.get("closed") == "true"
++
++
++def test_backfill_price_history_kalshi_uses_close_time_window(monkeypatch, db_session):
++    close_time = datetime(2026, 6, 15, 12, 0, 0)
++    market = Market(
++        slug="kalshi-backfill", title="T", source="kalshi",
++        external_ref="SERIES-TICKER-X", close_time=close_time,
++        status=MarketStatus.RESOLVED,
++    )
++    db_session.add(market)
++    db_session.commit()
++
++    seen_params = {}
++
++    def fake_get(url, params=None, timeout=None):
++        seen_params.update(params)
++        return _FakeResponse({"candlesticks": []})
++
++    monkeypatch.setattr(ingest.httpx, "get", fake_get)
++    ingest.backfill_price_history(db_session, market)
++
++    expected_end = int(close_time.replace(tzinfo=timezone.utc).timestamp())
++    assert seen_params.get("end_ts") == expected_end
++    assert seen_params.get("start_ts") == expected_end - 60 * 86400

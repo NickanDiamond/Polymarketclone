@@ -422,18 +422,38 @@ def fetch_kalshi_markets(
     return parsed
 
 
-def fetch_kalshi_price_history(series_ticker: str, ticker: str) -> list[tuple[datetime, float]]:
+def fetch_kalshi_price_history(
+    series_ticker: str, ticker: str,
+    start_ts: Optional[int] = None, end_ts: Optional[int] = None,
+) -> list[tuple[datetime, float]]:
     """(timestamp, yes_prob) candlestick closes, oldest first. Tries the
     live candlesticks endpoint first, then the historical one Kalshi uses
     for markets that settled before its historical-data cutover.
+
+    A live call showed this endpoint flatly rejects a request with no
+    `start_ts` ("Query argument start_ts is required, but not found") —
+    it's not optional the way the old code assumed. Defaults to the 60
+    days up to `end_ts` (or now) when the caller doesn't supply a window;
+    with `period_interval=60` (hourly) that's comfortably under the
+    endpoint's per-request candle cap while still covering far more than
+    the backtest's snapshot lookback needs.
     """
+    if end_ts is None:
+        end_ts = int(datetime.now(timezone.utc).timestamp())
+    if start_ts is None:
+        start_ts = end_ts - 60 * 86400
+
     urls = [
         f"{KALSHI_BASE_URL}/series/{series_ticker}/markets/{ticker}/candlesticks",
         f"{KALSHI_BASE_URL}/historical/markets/{ticker}/candlesticks",
     ]
     for url in urls:
         try:
-            resp = httpx.get(url, params={"period_interval": 60}, timeout=HTTP_TIMEOUT)
+            resp = httpx.get(
+                url,
+                params={"period_interval": 60, "start_ts": start_ts, "end_ts": end_ts},
+                timeout=HTTP_TIMEOUT,
+            )
             resp.raise_for_status()
             data = resp.json()
         except (httpx.HTTPError, ValueError):
@@ -577,10 +597,16 @@ def backfill_price_history(db: Session, market: Market) -> int:
     if market.source == "polymarket":
         # We don't persist the CLOB token id on Market (only external_ref,
         # the condition id) — re-fetch it from Gamma by condition id.
+        #
+        # A live call showed querying by condition_ids with no `closed`
+        # filter returns zero matches for an already-resolved market —
+        # Gamma's default here only surfaces still-open markets. Every
+        # market this function is called for is RESOLVED (so definitely
+        # closed on the exchange), so ask for closed=true explicitly.
         try:
             resp = httpx.get(
                 POLYMARKET_GAMMA_URL,
-                params={"condition_ids": market.external_ref},
+                params={"condition_ids": market.external_ref, "closed": "true"},
                 timeout=HTTP_TIMEOUT,
             )
             resp.raise_for_status()
@@ -598,7 +624,14 @@ def backfill_price_history(db: Session, market: Market) -> int:
         # conventional prefix (text before the last "-" segment) as a
         # best-effort fallback if we don't have it on hand.
         series_ticker = market.external_ref.rsplit("-", 1)[0]
-        history = fetch_kalshi_price_history(series_ticker, market.external_ref)
+        end_ts = (
+            int(market.close_time.replace(tzinfo=timezone.utc).timestamp())
+            if market.close_time else None
+        )
+        start_ts = end_ts - 60 * 86400 if end_ts is not None else None
+        history = fetch_kalshi_price_history(
+            series_ticker, market.external_ref, start_ts=start_ts, end_ts=end_ts,
+        )
     else:
         return 0
 

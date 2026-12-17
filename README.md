@@ -56,7 +56,7 @@ backend/
     backtest.py                CLI: grades the engine against resolved markets
     seed.py                    demo users + local markets + simulated betting history
   tests/                      pytest suite (auth, betting math, EV engine, ingest
-                               parsing, backtest math — 57 tests, no live network)
+                               parsing, backtest math — 61 tests, no live network)
 frontend/
   src/
     pages/                     Markets, MarketDetail, Recommendations, Portfolio, auth
@@ -109,7 +109,7 @@ source .venv/bin/activate
 pytest
 ```
 
-57 tests covering auth, market/bet creation, insufficient-balance
+61 tests covering auth, market/bet creation, insufficient-balance
 rejection, pari-mutuel payout math, the EV engine's estimator logic
 (including a synthetic "whipsawed price" scenario, ingested-market
 history, and that confidence/price comparisons use the real exchange's
@@ -220,8 +220,18 @@ seen firsthand. It's since been run against both exchanges' real APIs:
   markets (several legs bundled under one ticker) rather than plain
   binaries, which `parse_kalshi_market()` now detects and skips instead
   of mangling into a garbage merged title. `parse_kalshi_market()` and
-  its tests were updated to match; a follow-up live run is needed to
-  confirm real Kalshi markets now ingest end-to-end.
+  its tests were updated to match, and a follow-up live ingest confirmed
+  it: 35 real Kalshi markets ingested with zero errors (up from 0).
+
+A separate live run of the backtest's own price-history backfill
+(`backfill_price_history`, used to pull a resolved market's *full*
+history rather than just whatever's been polled since this app started
+running) turned up two more real mismatches, now fixed: Polymarket's
+Gamma API returns zero matches for an already-closed market's
+`condition_ids` unless `closed=true` is passed explicitly (it defaults
+to open-only); and Kalshi's `/candlesticks` endpoint flatly rejects a
+request with no `start_ts`/`end_ts` ("Query argument start_ts is
+required, but not found") — both calls now pass those explicitly.
 
 Every parse function is still defensive (skips rather than crashes on
 anything unexpected) and each per-market failure is caught individually
