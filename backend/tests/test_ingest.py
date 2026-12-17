@@ -215,6 +215,77 @@ def test_parse_kalshi_market_skips_missing_price():
     assert parse_kalshi_market({"ticker": "ABC"}) is None
 
 
+def test_parse_kalshi_market_skips_multivariate_combo():
+    # Confirmed live: Kalshi's "open" listing is currently dominated by
+    # these bundled-leg combo markets, flagged by mve_collection_ticker.
+    raw = {
+        "ticker": "KXMVECROSSCATEGORY-S2026ABC",
+        "mve_collection_ticker": "KXMVECROSSCATEGORY-S2026ABC",
+        "title": "yes Indiana,yes Brandon Ingram: 15+,yes Julius Randle: 15+",
+        "last_price_dollars": "0.0000",
+        "status": "active",
+    }
+    assert parse_kalshi_market(raw) is None
+
+
+def test_parse_kalshi_market_uses_last_price_dollars_not_cents():
+    # Confirmed live: last_price/yes_bid/yes_ask came back null on every
+    # sampled market — only the _dollars fields were actually populated,
+    # and they're already on a 0-1 scale (not 0-100 cents).
+    raw = {
+        "ticker": "KXNBARACE-26DEC16PHXDET-10-PHX",
+        "title": "Phoenix reaches 10 points first",
+        "status": "determined",
+        "result": "no",
+        "last_price": None,
+        "last_price_dollars": "0.0100",
+        "yes_bid": None,
+        "yes_ask": None,
+        "yes_bid_dollars": "0.0000",
+        "yes_ask_dollars": "1.0000",
+    }
+    parsed = parse_kalshi_market(raw)
+    assert parsed is not None
+    assert abs(parsed["yes_prob"] - 0.01) < 1e-9
+    # "determined" is Kalshi's real status value for a closed market —
+    # the old code's closed-check didn't recognize it at all.
+    assert parsed["closed"] is True
+    assert parsed["resolved_outcome"] == Outcome.NO
+
+
+def test_parse_kalshi_market_ignores_degenerate_bid_ask_on_closed_market():
+    # A closed market with no live order book defaults yes_bid/ask_dollars
+    # to the degenerate (0.0, 1.0) pair — that's not a real midpoint, and
+    # last_price_dollars (the actual last trade) should win instead.
+    raw = {
+        "ticker": "ABC",
+        "status": "finalized",
+        "result": "yes",
+        "last_price_dollars": "0.9900",
+        "yes_bid_dollars": "0.0000",
+        "yes_ask_dollars": "1.0000",
+    }
+    parsed = parse_kalshi_market(raw)
+    assert parsed is not None
+    assert abs(parsed["yes_prob"] - 0.99) < 1e-9
+
+
+def test_parse_kalshi_market_open_zero_price_falls_back_to_bid_ask_dollars():
+    # An open market with no trade yet often reports last_price_dollars
+    # as "0.0000", which is a "no data yet" placeholder, not a confirmed
+    # 0% probability — prefer a real bid/ask midpoint when there is one.
+    raw = {
+        "ticker": "ABC",
+        "status": "active",
+        "last_price_dollars": "0.0000",
+        "yes_bid_dollars": "0.4000",
+        "yes_ask_dollars": "0.6000",
+    }
+    parsed = parse_kalshi_market(raw)
+    assert parsed is not None
+    assert abs(parsed["yes_prob"] - 0.5) < 1e-9
+
+
 # ---------------------------------------------------------------------
 # Fetch pagination (httpx.get monkeypatched — no network)
 # ---------------------------------------------------------------------

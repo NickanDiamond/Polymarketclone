@@ -56,7 +56,7 @@ backend/
     backtest.py                CLI: grades the engine against resolved markets
     seed.py                    demo users + local markets + simulated betting history
   tests/                      pytest suite (auth, betting math, EV engine, ingest
-                               parsing, backtest math — 53 tests, no live network)
+                               parsing, backtest math — 57 tests, no live network)
 frontend/
   src/
     pages/                     Markets, MarketDetail, Recommendations, Portfolio, auth
@@ -109,7 +109,7 @@ source .venv/bin/activate
 pytest
 ```
 
-53 tests covering auth, market/bet creation, insufficient-balance
+57 tests covering auth, market/bet creation, insufficient-balance
 rejection, pari-mutuel payout math, the EV engine's estimator logic
 (including a synthetic "whipsawed price" scenario, ingested-market
 history, and that confidence/price comparisons use the real exchange's
@@ -198,19 +198,37 @@ logic testable without hitting the network at all.
 
 ### A note on verifying the ingest code
 
-This was built in a sandboxed environment whose network egress doesn't
-reach `gamma-api.polymarket.com`, `clob.polymarket.com`, or
-`api.elections.kalshi.com` — so the parsing logic is based on each
-exchange's published API docs, not a live response seen firsthand. Every
-parse function is defensive (accepts a couple of plausible field-name
-variants, skips rather than crashes on anything unexpected) and the
-whole pipeline was smoke-tested end-to-end against the *blocked* network
-(confirms it fails closed: logs a warning, returns an empty list, never
-crashes the app). Once this is deployed somewhere with normal internet
-access, check `GET /api/markets` for polymarket/kalshi-sourced rows, or
-the server logs after `POST /api/admin/ingest/run`, to confirm the field
-mapping is right — if a provider changed something, `ingest.py`'s
-`parse_*` functions are the only place that needs a fix.
+This was originally built in a sandboxed environment whose network
+egress doesn't reach `gamma-api.polymarket.com`, `clob.polymarket.com`,
+or `api.elections.kalshi.com` — so the first pass at the parsing logic
+was based on each exchange's published API docs, not a live response
+seen firsthand. It's since been run against both exchanges' real APIs:
+
+* **Polymarket — confirmed working.** A live ingest run pulled 578 real
+  markets from the Gamma API with zero parse errors.
+* **Kalshi — initially broken, now fixed after a live field-name
+  correction.** The first live run returned 0 markets with no errors
+  (silently-failing-closed, not a crash — but still wrong). Hitting
+  `/trade-api/v2/markets` directly turned up three real mismatches
+  between the docs-based code and what the API actually returns:
+  `last_price`/`yes_bid`/`yes_ask` (the integer-cents fields) came back
+  null on every market sampled, with the real price only in the
+  decimal-dollar fields (`last_price_dollars`, etc., already 0-1 scale
+  rather than cents); a closed/settled market's own `status` field reads
+  "determined"/"finalized", not literally "closed"/"settled"; and
+  Kalshi's current "open" listing is dominated by multivariate "combo"
+  markets (several legs bundled under one ticker) rather than plain
+  binaries, which `parse_kalshi_market()` now detects and skips instead
+  of mangling into a garbage merged title. `parse_kalshi_market()` and
+  its tests were updated to match; a follow-up live run is needed to
+  confirm real Kalshi markets now ingest end-to-end.
+
+Every parse function is still defensive (skips rather than crashes on
+anything unexpected) and each per-market failure is caught individually
+so one bad record never kills the whole batch. If a provider changes a
+field again, `ingest.py`'s `parse_*` functions are the only place that
+needs a fix — check `GET /api/markets` for polymarket/kalshi-sourced
+rows, or the server logs after `POST /api/admin/ingest/run`.
 
 ## How the recommendation engine works
 

@@ -48,6 +48,27 @@ README "Backtest" section for the full writeup of each):
     open — a market we're already tracking stops showing up in an
     open-only listing the instant it closes, so an open-only scan can
     never actually observe (or locally resolve) a transition.
+
+Confirmed against a real live call to Kalshi's /trade-api/v2/markets
+(this environment's own network can't reach it, but a live run from the
+user's machine could) and fixed here:
+
+  * Kalshi's integer-cents price fields (`last_price`, `yes_bid`,
+    `yes_ask`) came back null on every sampled market — the real price
+    lives in the decimal-dollar fields (`last_price_dollars`,
+    `yes_bid_dollars`, `yes_ask_dollars`), already on a 0-1 scale. The
+    cents fields are kept only as a defensive fallback.
+  * A market's own `status` field is not literally "closed"/"settled" —
+    querying status=closed returns markets with status "determined";
+    status=settled returns "finalized". The old code's closed-check only
+    matched "closed"/"settled"/"finalized" and silently missed every
+    "determined" market.
+  * Kalshi's "open" listing is currently dominated by multivariate
+    "combo" markets (several underlying legs bundled under one ticker,
+    flagged by an `mve_collection_ticker` field) rather than plain
+    single-outcome binaries. These are skipped entirely now — parsing
+    one as if it were a plain market merged all its legs' titles into
+    one garbage string and had no meaningful single price.
 """
 
 import json
@@ -258,29 +279,82 @@ def fetch_polymarket_price_history(token_id: str) -> list[tuple[datetime, float]
 # ---------------------------------------------------------------------
 
 
+def _kalshi_price(raw: dict, closed: bool) -> Optional[float]:
+    """Pick a yes-probability out of whichever price fields Kalshi
+    actually populated for this market.
+
+    A live call against /trade-api/v2/markets showed `last_price`,
+    `yes_bid`, and `yes_ask` (the integer-cents fields) null on every
+    market sampled — the real price lived in the decimal-dollar fields
+    (`last_price_dollars`, `yes_bid_dollars`, `yes_ask_dollars`), already
+    on a 0-1 scale rather than 0-100 cents. Those are tried first; the
+    cents fields are kept as a fallback in case some market or a future
+    response shape still uses them.
+
+    A `last_price_dollars` of exactly 0.0 on a still-open market usually
+    means "no trade has happened yet", not a confirmed 0% probability —
+    prefer the bid/ask midpoint there if there's a real one. Kalshi's
+    default bid/ask once a market has no live order book left (e.g.
+    already closed) collapses to the degenerate (0.0, 1.0) pair, which
+    isn't a meaningful midpoint either, so that pair is ignored.
+    """
+
+    def _f(value):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    last_dollars = _f(raw.get("last_price_dollars"))
+    if last_dollars is not None and (closed or last_dollars > 0):
+        return last_dollars
+
+    bid_d, ask_d = _f(raw.get("yes_bid_dollars")), _f(raw.get("yes_ask_dollars"))
+    if bid_d is not None and ask_d is not None and not (bid_d == 0.0 and ask_d == 1.0):
+        return (bid_d + ask_d) / 2
+
+    if last_dollars is not None:
+        return last_dollars  # open market, genuinely no price signal at all
+
+    last_cents = _f(raw.get("last_price"))
+    if last_cents is not None:
+        return last_cents / 100.0
+
+    bid, ask = _f(raw.get("yes_bid")), _f(raw.get("yes_ask"))
+    if bid is not None and ask is not None:
+        return (bid + ask) / 200.0
+
+    return None
+
+
 def parse_kalshi_market(raw: dict) -> Optional[dict]:
-    """Normalize one Kalshi /markets object. Kalshi prices are integer
-    cents (0-100); we convert to a 0-1 probability throughout this app.
+    """Normalize one Kalshi /markets object.
+
+    Skips multivariate "combo" markets (several underlying legs bundled
+    under one ticker, flagged by an `mve_collection_ticker` field) — a
+    live call showed these currently dominate Kalshi's "open" listing,
+    and parsing one as a plain binary market would merge all its legs'
+    titles together into one garbage string with no single meaningful
+    price.
     """
     ticker = raw.get("ticker")
     if not ticker:
         return None
 
-    last_price = raw.get("last_price")
-    if last_price is None:
-        # Fall back to the mid of the yes bid/ask if there's no last trade yet.
-        bid, ask = raw.get("yes_bid"), raw.get("yes_ask")
-        if bid is None or ask is None:
-            return None
-        last_price = (bid + ask) / 2
-
-    try:
-        yes_prob = float(last_price) / 100.0
-    except (TypeError, ValueError):
+    if raw.get("mve_collection_ticker"):
         return None
 
     status = (raw.get("status") or "").lower()
-    closed = status in ("closed", "settled", "finalized")
+    # A live call showed a market's own `status` field is not literally
+    # "closed"/"settled" — querying status=closed returns markets whose
+    # status field says "determined"; status=settled returns "finalized".
+    # The previous check here only matched "closed"/"settled"/"finalized"
+    # and silently missed every "determined" market.
+    closed = status in ("closed", "settled", "finalized", "determined")
+
+    yes_prob = _kalshi_price(raw, closed)
+    if yes_prob is None:
+        return None
 
     result = (raw.get("result") or "").lower()
     resolved_outcome = None
