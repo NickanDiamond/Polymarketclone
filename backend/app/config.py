@@ -1,3 +1,5 @@
+from typing import Optional
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,7 +20,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./predictionmkt.db"
     starting_balance: float = 1000.0
 
-    odds_api_key: str | None = None
+    odds_api_key: Optional[str] = None
 
     # Comma-separated list of allowed frontend origins, e.g.
     #   https://edge-nick.vercel.app,http://localhost:5173

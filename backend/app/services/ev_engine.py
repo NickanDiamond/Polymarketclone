@@ -38,6 +38,7 @@ before resolution; the docstring there explains why.)
 """
 
 from dataclasses import dataclass
+from typing import Optional
 
 from sqlalchemy.orm import Session
 
@@ -61,7 +62,7 @@ class FairValueEstimator:
     def applies_to(self, market: Market) -> bool:
         return True
 
-    def estimate(self, db: Session, market: Market) -> Estimate | None:
+    def estimate(self, db: Session, market: Market) -> Optional[Estimate]:
         raise NotImplementedError
 
 
@@ -128,7 +129,7 @@ class HistoricalDriftEstimator(FairValueEstimator):
     def applies_to(self, market: Market) -> bool:
         return True
 
-    def estimate(self, db: Session, market: Market) -> Estimate | None:
+    def estimate(self, db: Session, market: Market) -> Optional[Estimate]:
         using_external = market.source != "local"
         points = list(market.external_price_points) if using_external else list(market.price_points)
 
@@ -188,7 +189,7 @@ class ExternalOddsEstimator(FairValueEstimator):
     def applies_to(self, market: Market) -> bool:
         return bool(market.external_ref) and bool(settings.odds_api_key)
 
-    def estimate(self, db: Session, market: Market) -> Estimate | None:
+    def estimate(self, db: Session, market: Market) -> Optional[Estimate]:
         if not self.applies_to(market):
             return None
         try:
@@ -249,12 +250,12 @@ def _ev_per_dollar(fair_prob: float, price: float) -> float:
     return fair_prob / price - 1
 
 
-def evaluate_market(db: Session, market: Market) -> dict | None:
+def evaluate_market(db: Session, market: Market) -> Optional[dict]:
     """Run every applicable estimator on `market`, keep the most confident
     result, and turn it into a ranked recommendation dict (or None if no
     estimator produced a usable signal, or the edge is negative).
     """
-    best: Estimate | None = None
+    best: Optional[Estimate] = None
     for estimator in ESTIMATORS:
         if not estimator.applies_to(market):
             continue

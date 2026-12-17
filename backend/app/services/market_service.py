@@ -1,5 +1,6 @@
 import re
 from datetime import datetime
+from typing import Optional
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
@@ -15,7 +16,7 @@ def slugify(title: str) -> str:
 
 
 def create_market(db: Session, title: str, description: str, category: str,
-                   external_ref: str | None, close_time: datetime | None) -> Market:
+                   external_ref: Optional[str], close_time: Optional[datetime]) -> Market:
     base_slug = slugify(title)
     slug = base_slug
     n = 1

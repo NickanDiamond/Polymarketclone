@@ -53,6 +53,7 @@ README "Backtest" section for the full writeup of each):
 import json
 import logging
 from datetime import datetime, timezone
+from typing import Optional
 
 import httpx
 from sqlalchemy.orm import Session
@@ -82,7 +83,7 @@ def _maybe_json(value):
     return value
 
 
-def _parse_timestamp(value) -> datetime | None:
+def _parse_timestamp(value) -> Optional[datetime]:
     """Best-effort parse of a timestamp field from either exchange into a
     naive UTC datetime. Returns None rather than raising on anything
     missing or unparseable — a market just won't have a usable close_time
@@ -113,7 +114,7 @@ def _parse_timestamp(value) -> datetime | None:
 # ---------------------------------------------------------------------
 
 
-def parse_polymarket_market(raw: dict) -> dict | None:
+def parse_polymarket_market(raw: dict) -> Optional[dict]:
     """Normalize one Gamma API market object. Returns None if the record
     is missing something we can't work without (no YES/NO outcome pair).
     """
@@ -257,7 +258,7 @@ def fetch_polymarket_price_history(token_id: str) -> list[tuple[datetime, float]
 # ---------------------------------------------------------------------
 
 
-def parse_kalshi_market(raw: dict) -> dict | None:
+def parse_kalshi_market(raw: dict) -> Optional[dict]:
     """Normalize one Kalshi /markets object. Kalshi prices are integer
     cents (0-100); we convert to a 0-1 probability throughout this app.
     """

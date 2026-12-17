@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Optional
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -42,8 +43,8 @@ class MarketCreate(BaseModel):
     title: str
     description: str = ""
     category: str = "general"
-    external_ref: str | None = None
-    close_time: datetime | None = None
+    external_ref: Optional[str] = None
+    close_time: Optional[datetime] = None
 
 
 class MarketOut(BaseModel):
@@ -54,11 +55,11 @@ class MarketOut(BaseModel):
     category: str
     source: str
     status: MarketStatus
-    resolved_outcome: Outcome | None
+    resolved_outcome: Optional[Outcome]
     yes_pool: float
     no_pool: float
     implied_yes_prob: float
-    close_time: datetime | None
+    close_time: Optional[datetime]
     created_at: datetime
 
     class Config:
@@ -85,7 +86,7 @@ class BetOut(BaseModel):
     stake: float
     price_at_bet: float
     status: BetStatus
-    payout: float | None
+    payout: Optional[float]
     placed_at: datetime
 
     class Config:

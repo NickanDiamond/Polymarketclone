@@ -49,6 +49,7 @@ for it. That's a real gap, not swept under the rug — see the README.
 
 import argparse
 from datetime import datetime, timedelta
+from typing import Optional
 
 from app.database import SessionLocal
 from app.models import ExternalPricePoint, Market, MarketStatus, Outcome
@@ -61,7 +62,7 @@ def brier_score(prob: float, outcome: float) -> float:
     return (prob - outcome) ** 2
 
 
-def backtest_market(market: Market, snapshot_hours: int) -> dict | None:
+def backtest_market(market: Market, snapshot_hours: int) -> Optional[dict]:
     # close_time (not resolved_at!) anchors the snapshot — see the module
     # docstring for why. A market without a close_time we could parse at
     # ingest just isn't eligible for the backtest.

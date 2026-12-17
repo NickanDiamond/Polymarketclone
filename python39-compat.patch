@@ -1,0 +1,246 @@
+diff --git a/backend/app/auth.py b/backend/app/auth.py
+index fa36be7..4a2148e 100644
+--- a/backend/app/auth.py
++++ b/backend/app/auth.py
+@@ -1,4 +1,5 @@
+ from datetime import datetime, timedelta
++from typing import Optional
+ 
+ from jose import JWTError, jwt
+ from passlib.context import CryptContext
+@@ -16,7 +17,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
+     return pwd_context.verify(plain_password, hashed_password)
+ 
+ 
+-def create_access_token(subject: str, expires_delta: timedelta | None = None) -> str:
++def create_access_token(subject: str, expires_delta: Optional[timedelta] = None) -> str:
+     expire = datetime.utcnow() + (
+         expires_delta or timedelta(minutes=settings.access_token_expire_minutes)
+     )
+@@ -24,7 +25,7 @@ def create_access_token(subject: str, expires_delta: timedelta | None = None) ->
+     return jwt.encode(to_encode, settings.secret_key, algorithm=settings.algorithm)
+ 
+ 
+-def decode_token(token: str) -> str | None:
++def decode_token(token: str) -> Optional[str]:
+     """Returns the subject (user id, as a string) or None if invalid/expired."""
+     try:
+         payload = jwt.decode(token, settings.secret_key, algorithms=[settings.algorithm])
+diff --git a/backend/app/backtest.py b/backend/app/backtest.py
+index c8d4d8a..a9f4f07 100644
+--- a/backend/app/backtest.py
++++ b/backend/app/backtest.py
+@@ -49,6 +49,7 @@ for it. That's a real gap, not swept under the rug — see the README.
+ 
+ import argparse
+ from datetime import datetime, timedelta
++from typing import Optional
+ 
+ from app.database import SessionLocal
+ from app.models import ExternalPricePoint, Market, MarketStatus, Outcome
+@@ -61,7 +62,7 @@ def brier_score(prob: float, outcome: float) -> float:
+     return (prob - outcome) ** 2
+ 
+ 
+-def backtest_market(market: Market, snapshot_hours: int) -> dict | None:
++def backtest_market(market: Market, snapshot_hours: int) -> Optional[dict]:
+     # close_time (not resolved_at!) anchors the snapshot — see the module
+     # docstring for why. A market without a close_time we could parse at
+     # ingest just isn't eligible for the backtest.
+diff --git a/backend/app/config.py b/backend/app/config.py
+index bd92f2f..7757cbe 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -1,3 +1,5 @@
++from typing import Optional
++
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ 
+@@ -18,7 +20,7 @@ class Settings(BaseSettings):
+     database_url: str = "sqlite:///./predictionmkt.db"
+     starting_balance: float = 1000.0
+ 
+-    odds_api_key: str | None = None
++    odds_api_key: Optional[str] = None
+ 
+     # Comma-separated list of allowed frontend origins, e.g.
+     #   https://edge-nick.vercel.app,http://localhost:5173
+diff --git a/backend/app/routers/markets.py b/backend/app/routers/markets.py
+index f2f3e2c..faf50f6 100644
+--- a/backend/app/routers/markets.py
++++ b/backend/app/routers/markets.py
+@@ -1,3 +1,5 @@
++from typing import Optional
++
+ from sqlalchemy.orm import Session
+ from fastapi import APIRouter, Depends, Query
+ 
+@@ -12,8 +14,8 @@ router = APIRouter(prefix="/api/markets", tags=["markets"])
+ 
+ @router.get("", response_model=list[MarketOut])
+ def list_markets(
+-    category: str | None = None,
+-    status: MarketStatus | None = None,
++    category: Optional[str] = None,
++    status: Optional[MarketStatus] = None,
+     db: Session = Depends(get_db),
+ ):
+     query = db.query(Market)
+diff --git a/backend/app/schemas.py b/backend/app/schemas.py
+index aef1b23..be91240 100644
+--- a/backend/app/schemas.py
++++ b/backend/app/schemas.py
+@@ -1,4 +1,5 @@
+ from datetime import datetime
++from typing import Optional
+ 
+ from pydantic import BaseModel, EmailStr, Field
+ 
+@@ -42,8 +43,8 @@ class MarketCreate(BaseModel):
+     title: str
+     description: str = ""
+     category: str = "general"
+-    external_ref: str | None = None
+-    close_time: datetime | None = None
++    external_ref: Optional[str] = None
++    close_time: Optional[datetime] = None
+ 
+ 
+ class MarketOut(BaseModel):
+@@ -54,11 +55,11 @@ class MarketOut(BaseModel):
+     category: str
+     source: str
+     status: MarketStatus
+-    resolved_outcome: Outcome | None
++    resolved_outcome: Optional[Outcome]
+     yes_pool: float
+     no_pool: float
+     implied_yes_prob: float
+-    close_time: datetime | None
++    close_time: Optional[datetime]
+     created_at: datetime
+ 
+     class Config:
+@@ -85,7 +86,7 @@ class BetOut(BaseModel):
+     stake: float
+     price_at_bet: float
+     status: BetStatus
+-    payout: float | None
++    payout: Optional[float]
+     placed_at: datetime
+ 
+     class Config:
+diff --git a/backend/app/services/ev_engine.py b/backend/app/services/ev_engine.py
+index 482a21d..9ac0bde 100644
+--- a/backend/app/services/ev_engine.py
++++ b/backend/app/services/ev_engine.py
+@@ -38,6 +38,7 @@ before resolution; the docstring there explains why.)
+ """
+ 
+ from dataclasses import dataclass
++from typing import Optional
+ 
+ from sqlalchemy.orm import Session
+ 
+@@ -61,7 +62,7 @@ class FairValueEstimator:
+     def applies_to(self, market: Market) -> bool:
+         return True
+ 
+-    def estimate(self, db: Session, market: Market) -> Estimate | None:
++    def estimate(self, db: Session, market: Market) -> Optional[Estimate]:
+         raise NotImplementedError
+ 
+ 
+@@ -128,7 +129,7 @@ class HistoricalDriftEstimator(FairValueEstimator):
+     def applies_to(self, market: Market) -> bool:
+         return True
+ 
+-    def estimate(self, db: Session, market: Market) -> Estimate | None:
++    def estimate(self, db: Session, market: Market) -> Optional[Estimate]:
+         using_external = market.source != "local"
+         points = list(market.external_price_points) if using_external else list(market.price_points)
+ 
+@@ -188,7 +189,7 @@ class ExternalOddsEstimator(FairValueEstimator):
+     def applies_to(self, market: Market) -> bool:
+         return bool(market.external_ref) and bool(settings.odds_api_key)
+ 
+-    def estimate(self, db: Session, market: Market) -> Estimate | None:
++    def estimate(self, db: Session, market: Market) -> Optional[Estimate]:
+         if not self.applies_to(market):
+             return None
+         try:
+@@ -249,12 +250,12 @@ def _ev_per_dollar(fair_prob: float, price: float) -> float:
+     return fair_prob / price - 1
+ 
+ 
+-def evaluate_market(db: Session, market: Market) -> dict | None:
++def evaluate_market(db: Session, market: Market) -> Optional[dict]:
+     """Run every applicable estimator on `market`, keep the most confident
+     result, and turn it into a ranked recommendation dict (or None if no
+     estimator produced a usable signal, or the edge is negative).
+     """
+-    best: Estimate | None = None
++    best: Optional[Estimate] = None
+     for estimator in ESTIMATORS:
+         if not estimator.applies_to(market):
+             continue
+diff --git a/backend/app/services/ingest.py b/backend/app/services/ingest.py
+index 4b90ae9..fdc16ee 100644
+--- a/backend/app/services/ingest.py
++++ b/backend/app/services/ingest.py
+@@ -53,6 +53,7 @@ README "Backtest" section for the full writeup of each):
+ import json
+ import logging
+ from datetime import datetime, timezone
++from typing import Optional
+ 
+ import httpx
+ from sqlalchemy.orm import Session
+@@ -82,7 +83,7 @@ def _maybe_json(value):
+     return value
+ 
+ 
+-def _parse_timestamp(value) -> datetime | None:
++def _parse_timestamp(value) -> Optional[datetime]:
+     """Best-effort parse of a timestamp field from either exchange into a
+     naive UTC datetime. Returns None rather than raising on anything
+     missing or unparseable — a market just won't have a usable close_time
+@@ -113,7 +114,7 @@ def _parse_timestamp(value) -> datetime | None:
+ # ---------------------------------------------------------------------
+ 
+ 
+-def parse_polymarket_market(raw: dict) -> dict | None:
++def parse_polymarket_market(raw: dict) -> Optional[dict]:
+     """Normalize one Gamma API market object. Returns None if the record
+     is missing something we can't work without (no YES/NO outcome pair).
+     """
+@@ -257,7 +258,7 @@ def fetch_polymarket_price_history(token_id: str) -> list[tuple[datetime, float]
+ # ---------------------------------------------------------------------
+ 
+ 
+-def parse_kalshi_market(raw: dict) -> dict | None:
++def parse_kalshi_market(raw: dict) -> Optional[dict]:
+     """Normalize one Kalshi /markets object. Kalshi prices are integer
+     cents (0-100); we convert to a 0-1 probability throughout this app.
+     """
+diff --git a/backend/app/services/market_service.py b/backend/app/services/market_service.py
+index a800eca..654f73c 100644
+--- a/backend/app/services/market_service.py
++++ b/backend/app/services/market_service.py
+@@ -1,5 +1,6 @@
+ import re
+ from datetime import datetime
++from typing import Optional
+ 
+ from fastapi import HTTPException
+ from sqlalchemy.orm import Session
+@@ -15,7 +16,7 @@ def slugify(title: str) -> str:
+ 
+ 
+ def create_market(db: Session, title: str, description: str, category: str,
+-                   external_ref: str | None, close_time: datetime | None) -> Market:
++                   external_ref: Optional[str], close_time: Optional[datetime]) -> Market:
+     base_slug = slugify(title)
+     slug = base_slug
+     n = 1

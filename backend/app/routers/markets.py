@@ -1,3 +1,5 @@
+from typing import Optional
+
 from sqlalchemy.orm import Session
 from fastapi import APIRouter, Depends, Query
 
@@ -12,8 +14,8 @@ router = APIRouter(prefix="/api/markets", tags=["markets"])
 
 @router.get("", response_model=list[MarketOut])
 def list_markets(
-    category: str | None = None,
-    status: MarketStatus | None = None,
+    category: Optional[str] = None,
+    status: Optional[MarketStatus] = None,
     db: Session = Depends(get_db),
 ):
     query = db.query(Market)
